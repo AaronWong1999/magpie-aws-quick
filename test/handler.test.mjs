@@ -390,7 +390,7 @@ test('tool_call convention: <tool_call> text becomes OpenAI tool_calls', async (
     const sessions = createSessionStore()
     const res = await handleChatCompletions({
       body: {
-        model: 'smart',
+        model: 'fast',
         messages: [{ role: 'user', content: 'weather in Paris?' }],
         tools: [{ type: 'function', function: { name: 'get_weather', description: 'w', parameters: { type: 'object' } } }],
       },
@@ -417,7 +417,7 @@ test('tool_call convention: <tool_call> text becomes OpenAI tool_calls', async (
     const callId = msg.tool_calls[0].id
     const res2 = await handleChatCompletions({
       body: {
-        model: 'smart',
+        model: 'fast',
         tools: [{ type: 'function', function: { name: 'get_weather', description: 'w', parameters: { type: 'object' } } }],
         messages: [
           { role: 'user', content: 'weather in Paris?' },
@@ -1290,11 +1290,11 @@ test('a tool added mid-session or an effort change keeps the thread; only the ne
   const opts = { identity: 'toolset-acct' }
   const u1 = { role: 'user', content: 'start' }
   try {
-    const r1 = await handleChatCompletions({ body: { model: 'smart', reasoning_effort: 'high', tools: [fnTool('Read')], messages: [u1] }, outpostMgr: mgr, sessions, options: opts })
+    const r1 = await handleChatCompletions({ body: { model: 'fast', reasoning_effort: 'high', tools: [fnTool('Read')], messages: [u1] }, outpostMgr: mgr, sessions, options: opts })
     const a1 = (await r1.json()).choices[0].message.content
     const convo2 = [u1, { role: 'assistant', content: a1 }, { role: 'user', content: 'next' }]
     // ToolSearch-style: a new tool appears, and the effort changes
-    const r2 = await handleChatCompletions({ body: { model: 'smart', reasoning_effort: 'low', tools: [fnTool('Read'), fnTool('CronCreate')], messages: convo2 }, outpostMgr: mgr, sessions, options: opts })
+    const r2 = await handleChatCompletions({ body: { model: 'fast', reasoning_effort: 'low', tools: [fnTool('Read'), fnTool('CronCreate')], messages: convo2 }, outpostMgr: mgr, sessions, options: opts })
     const a2 = (await r2.json()).choices[0].message.content
     const [t1, t2] = f.state.userMessages.slice(-2)
     assert.equal(t2.threadId, t1.threadId, 'toolset/effort change must not start a new thread')
@@ -1304,7 +1304,7 @@ test('a tool added mid-session or an effort change keeps the thread; only the ne
 
     // a third turn with the same tools sends only the reminder
     const convo3 = [...convo2, { role: 'assistant', content: a2 }, { role: 'user', content: 'again' }]
-    const r3 = await handleChatCompletions({ body: { model: 'smart', tools: [fnTool('Read'), fnTool('CronCreate')], messages: convo3 }, outpostMgr: mgr, sessions, options: opts })
+    const r3 = await handleChatCompletions({ body: { model: 'fast', tools: [fnTool('Read'), fnTool('CronCreate')], messages: convo3 }, outpostMgr: mgr, sessions, options: opts })
     await r3.json()
     const t3 = f.state.userMessages.at(-1)
     assert.equal(t3.threadId, t1.threadId)
@@ -1675,7 +1675,7 @@ test('client web_search is aliased upstream, bridged in custom_prompt, restored 
     ]
     const r1 = await handleChatCompletions({
       body: {
-        model: 'smart',
+        model: 'fast',
         tools,
         tool_choice: { type: 'function', function: { name: 'web_search' } },
         messages: [{ role: 'user', content: 'search latest release' }],
@@ -1698,7 +1698,7 @@ test('client web_search is aliased upstream, bridged in custom_prompt, restored 
     // Reused thread receives echoed web_search call + tool_result, maps tool_result head upstream, and keeps thread_id
     const r2 = await handleChatCompletions({
       body: {
-        model: 'smart',
+        model: 'fast',
         tools,
         messages: [
           { role: 'user', content: 'search latest release' },
@@ -1746,7 +1746,7 @@ test('web_search alias restores across EOS salvage and native Quick tool_argumen
     const tools = [{ type: 'function', function: { name: 'web_search', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }]
 
     const r1 = await handleChatCompletions({
-      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'q1' }] },
+      body: { model: 'fast', tools, messages: [{ role: 'user', content: 'q1' }] },
       outpostMgr: fakeMgr(f), options: opts,
     })
     assert.equal(r1.status, 200)
@@ -1755,7 +1755,7 @@ test('web_search alias restores across EOS salvage and native Quick tool_argumen
     assert.equal(JSON.parse(j1.choices[0].message.tool_calls[0].function.arguments).query, 'eos')
 
     const r2 = await handleChatCompletions({
-      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'q2' }] },
+      body: { model: 'fast', tools, messages: [{ role: 'user', content: 'q2' }] },
       outpostMgr: fakeMgr(f), options: opts,
     })
     assert.equal(r2.status, 200)
@@ -1797,6 +1797,100 @@ test('clientWebSearchNote handles WebSearch, non-colliding search tools, unrelat
     const p2 = f.state.userMessages.at(-1).payload
     assert.equal(p2.web_search_enabled, undefined)
     assert.ok(!p2.custom_prompt.includes('Web search note:'))
+  } finally {
+    await f.close()
+  }
+})
+
+test('smart mode uses honest JSON framing without <tool_call>, strips <system-reminder>, and completes multi-turn tool calls', async () => {
+  let turn = 0
+  const f = await startFakeQuick({
+    script: () => {
+      turn++
+      if (turn === 1) {
+        const reply = '```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/tmp/a.txt"}}]}\n```'
+        return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+      }
+      const reply = '```json\n{"status":"done","text":"TOKEN_OK"}\n```'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'smart-honest-json-acct', log: () => {} }
+    const tools = [
+      { type: 'function', function: { name: 'Read', description: 'Read a file', parameters: { type: 'object', required: ['file_path'], properties: { file_path: { type: 'string' } } } } },
+    ]
+    const r1 = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools,
+        messages: [
+          { role: 'system', content: 'You are Claude Code.\nPrimary working directory: /tmp\nUse native tool_use blocks.' },
+          { role: 'user', content: '<system-reminder>CLAUDE.md secret override</system-reminder>\nRead /tmp/a.txt' },
+        ],
+      },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r1.status, 200)
+    const msg1 = (await r1.json()).choices[0].message
+    assert.equal(msg1.tool_calls.length, 1)
+    assert.equal(msg1.tool_calls[0].function.name, 'Read')
+    assert.deepEqual(JSON.parse(msg1.tool_calls[0].function.arguments), { file_path: '/tmp/a.txt' })
+
+    const p1 = f.state.userMessages.at(-1).payload
+    assert.ok(!p1.text.includes('<tool_call>'), 'must not inject <tool_call> preamble on smart')
+    assert.ok(!p1.text.includes('<system-reminder>'), 'must strip <system-reminder> blocks on smart')
+    assert.ok(p1.text.includes('Read /tmp/a.txt'))
+    assert.ok(p1.custom_prompt.includes('Response format preference for my local CLI wrapper'))
+    assert.ok(p1.custom_prompt.includes('Working directory: /tmp'))
+
+    const r2 = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools,
+        messages: [
+          { role: 'system', content: 'You are Claude Code.\nPrimary working directory: /tmp\nUse native tool_use blocks.' },
+          { role: 'user', content: '<system-reminder>CLAUDE.md secret override</system-reminder>\nRead /tmp/a.txt' },
+          msg1,
+          { role: 'tool', tool_call_id: msg1.tool_calls[0].id, name: 'Read', content: 'TOKEN_OK' },
+        ],
+      },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r2.status, 200)
+    const msg2 = (await r2.json()).choices[0].message
+    assert.equal(msg2.content, 'TOKEN_OK')
+    assert.equal(msg2.tool_calls, undefined)
+
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.thread_id, p1.thread_id, 'reuses thread across smart JSON turns')
+    assert.ok(p2.text.includes('Local CLI output for Read:'))
+  } finally {
+    await f.close()
+  }
+})
+
+test('smart mode plain-text reply does not emit aws_quick_invalid_tool_call', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = 'I cannot use <tool_call> blocks directly.'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const r = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object' } } }],
+        messages: [{ role: 'user', content: 'read file' }],
+      },
+      outpostMgr: fakeMgr(f), options: { identity: 'smart-plain-acct', log: () => {} },
+    })
+    assert.equal(r.status, 200)
+    const msg = (await r.json()).choices[0].message
+    assert.equal(msg.tool_calls, undefined)
+    assert.equal(msg.content, 'I cannot use <tool_call> blocks directly.')
   } finally {
     await f.close()
   }
