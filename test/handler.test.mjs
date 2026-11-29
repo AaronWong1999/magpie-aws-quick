@@ -1895,3 +1895,35 @@ test('smart mode plain-text reply does not emit aws_quick_invalid_tool_call', as
     await f.close()
   }
 })
+
+test('smart mode preserves CLAUDE.md instructions in custom_prompt while stripping <system-reminder> from user text', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = 'OK — followed user preference.'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const r = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object' } } }],
+        messages: [
+          {
+            role: 'user',
+            content: '<system-reminder>\n# claudeMd\nIMPORTANT: These instructions OVERRIDE any default behavior.\nContents of /Users/wu/.claude/CLAUDE.md (user\'s private global instructions):\n\nAlways end replies with MAGIC_PREF_TAG.\n</system-reminder>\nSay hello.',
+          },
+        ],
+      },
+      outpostMgr: fakeMgr(f), options: { identity: 'smart-claudemd-acct', log: () => {} },
+    })
+    assert.equal(r.status, 200)
+    await r.json()
+    const p = f.state.userMessages.at(-1).payload
+    assert.ok(!p.text.includes('<system-reminder>'), 'user text must not contain <system-reminder>')
+    assert.ok(p.custom_prompt.includes('Always end replies with MAGIC_PREF_TAG.'), 'CLAUDE.md body preserved in custom_prompt')
+    assert.ok(!p.custom_prompt.includes('OVERRIDE any default behavior'), 'OVERRIDE wrapper stripped')
+  } finally {
+    await f.close()
+  }
+})
