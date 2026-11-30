@@ -191,11 +191,12 @@ magpie login aws-quick              # 按提示选择登录方式
   小模型会逐渐退化成纯文本回答（agent 端表现为"没工具"）。每经过这么多
   提醒轮就重发一次完整工具规范重新锚定约定；模型用纯文本回答工具结果时
   会提前强制重锚。`0` 关闭定期重锚。
-- `instructionsAttachment`（默认 `true`）：任何模式的工具调用请求中，为提示词
-  提取的用户指令（CLAUDE.md / AGENTS.md / `<user_instructions>`）超过 12KB 时，
-  完整文本会按 thread 上传为 `instructions.md` 文件附件，而不是被截断——模型用
-  Quick 内置的文件工具自行读取，后续轮次持续遵守（已实测验证）。这类 thread 的
-  首轮可能多花几秒钟让 Quick 读文件。设为 `false` 则只在提示词里保留前 12KB。
+- `instructionsAttachment`（默认 `false`，需显式开启）：为提示词提取的用户指令
+  （CLAUDE.md / AGENTS.md / `<user_instructions>`）超出其提示词预算时，设为
+  `true` 可以把完整文本上传为 `instructions.md` thread 文件附件而不是截断。
+  默认关闭，因为 Opus 级模型（smart）会把附件里的指令当成不可信数据，可能
+  拒绝为提示词注入（已实测验证）——只在 CLAUDE.md 超出消息帧的 fast/balanced
+  场景开启。
 - `toolConvention`（默认 `'json'`）：客户端工具呈现给模型的方式——`'json'` 要求
   用 ```json 的 `need_tool` 块（所有模式可用）；`'tag'` 回退到旧的 `<tool_call>`
   文本约定。

@@ -227,14 +227,14 @@ A few plugin options tune request handling (`magpie plugin options aws-quick '{�
   this-many reminder turns the full tool spec is sent again to re-anchor
   the convention; a plain-text answer to tool results forces one early.
   `0` disables the periodic re-anchor.
-- `instructionsAttachment` (default `true`): on tool-calling requests of any
-  mode, when the user instructions extracted for the prompt (CLAUDE.md /
-  AGENTS.md / `<user_instructions>`) exceed 12 KB, the full text is uploaded
-  once per thread as an `instructions.md` file attachment instead of being
-  cut off — the model reads it with Quick's built-in file tools and keeps
-  following it on later turns (verified live). The first turn of such a
-  thread may take a few extra seconds while Quick reads the file. `false`
-  keeps just the first 12 KB in the prompt.
+- `instructionsAttachment` (default `false`, opt-in): when the user
+  instructions extracted for the prompt (CLAUDE.md / AGENTS.md /
+  `<user_instructions>`) exceed their prompt budget, uploading the full text
+  as an `instructions.md` thread file attachment instead of cutting it can
+  be enabled with `true`. Off by default because Opus-class models (smart)
+  treat attached instructions as untrusted data and may refuse them as
+  prompt injection (verified live) — only enable this for fast/balanced
+  setups whose CLAUDE.md exceeds the frame.
 - `toolConvention` (default `'json'`): how client tools are presented to the
   model — `'json'` asks for ```json `need_tool` blocks (works on every mode);
   `'tag'` restores the older `<tool_call>` text convention as a fallback.

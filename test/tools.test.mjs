@@ -516,3 +516,17 @@ test('buildHonestJsonPrompt renders the cwd with forward slashes and the path ru
   assert.ok(!prompt.includes(`Working directory: D:${BS}Mimir`), 'no backslash cwd')
   assert.ok(prompt.includes('3. Inside the JSON, write file paths with forward slashes (e.g. "D:/project/src/app.ts"), never backslashes.'), 'rule 3 line')
 })
+
+test('byte-based prefs cap never splits a multibyte character', () => {
+  const zh = '原则一二三四五六七八九十'
+  const body = zh.repeat(2000) // ~ tens of KB of 3-byte chars
+  const sys = 'Contents of /x/CLAUDE.md:\n\n' + body
+  for (const budget of [1000, 1001, 1002, 12288]) {
+    const prompt = buildHonestJsonPrompt([], sys, [], { prefsBudget: budget })
+    assert.ok(!prompt.includes('�'), `budget=${budget} no replacement char`)
+    const marker = prompt.split("User's personal preferences and instructions:\n")[1] ?? ''
+    assert.ok(byteLen(marker.trimEnd()) <= budget, `budget=${budget} within byte budget`)
+    // every char of the cut text is a full source char
+    for (const ch of marker.trimEnd()) assert.ok(zh.includes(ch) || ch.trim() === '', `budget=${budget} whole chars`)
+  }
+})

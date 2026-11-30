@@ -2190,7 +2190,7 @@ const instrTurn = (mgr, sessions, calls, messages, { model = 'fast', stream = tr
     body: { model, stream, messages, tools: tools ?? [fnTool('Read')] },
     outpostMgr: mgr,
     sessions,
-    options: { identity, log: () => {}, fetchImpl: uploadFetch(calls), ...extraOpts },
+    options: { instructionsAttachment: true, identity, log: () => {}, fetchImpl: uploadFetch(calls), ...extraOpts },
   })
 
 const sseFullText = async (r) =>
@@ -2202,7 +2202,7 @@ for (const mode of ['fast', 'smart']) {
     const calls = []
     try {
       const sessions = createSessionStore()
-      const sys = claudeMdSystem(20)
+      const sys = claudeMdSystem(40)
       const msgs = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
       const r1 = await instrTurn(directMgr(f), sessions, calls, msgs, { model: mode })
       assert.equal(r1.status, 200)
@@ -2236,7 +2236,7 @@ test('json mode: oversized instructions reuse the thread file, then re-upload on
   try {
     const sessions = createSessionStore()
     const mgr = directMgr(f)
-    const sys = claudeMdSystem(20)
+    const sys = claudeMdSystem(40)
     const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
     const r1 = await instrTurn(mgr, sessions, calls, msgs1)
     await sseFullText(r1)
@@ -2283,12 +2283,12 @@ test('instructions upload failure falls back with the system note (json mode)', 
   const logs = []
   try {
     const sessions = createSessionStore()
-    const sys = claudeMdSystem(20)
+    const sys = claudeMdSystem(40)
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: true, tools: [fnTool('Read')], messages: [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }] },
       outpostMgr: directMgr(f),
       sessions,
-      options: { identity: 'instr-fail-acct', log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
+      options: { instructionsAttachment: true, identity: 'instr-fail-acct', log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
     })
     const full = await sseFullText(res)
     const p = f.state.userMessages.at(-1).payload
@@ -2302,19 +2302,26 @@ test('instructions upload failure falls back with the system note (json mode)', 
   }
 })
 
-test('instructionsAttachment: false keeps the in-prompt cap behaviour', async () => {
+test('instructionsAttachment defaults to OFF: even oversized preferences never upload', async () => {
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
   try {
     const sessions = createSessionStore()
     const res = await instrTurn(directMgr(f), sessions, calls,
-      [{ role: 'system', content: claudeMdSystem(20) }, { role: 'user', content: 'hi' }],
+      [{ role: 'system', content: claudeMdSystem(60) }, { role: 'user', content: 'hi' }],
       { extraOpts: { instructionsAttachment: false } })
-    const full = await sseFullText(res)
-    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload attempted')
-    const p = f.state.userMessages.at(-1).payload
-    assert.ok(!p.custom_prompt.includes('attached file'))
-    assert.ok(full.includes('系统提示词末尾裁掉约'), 'system note reported when disabled')
+    // explicit false and omitted behave the same; also run one with no option at all
+    const resDefault = await instrTurn(directMgr(f), sessions, calls,
+      [{ role: 'system', content: claudeMdSystem(60) }, { role: 'user', content: 'hi' }],
+      { extraOpts: { instructionsAttachment: undefined } })
+    for (const r of [res, resDefault]) {
+      const full = await sseFullText(r)
+      assert.ok(full.includes('系统提示词末尾裁掉约'), 'system note reported when off')
+    }
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload attempted either way')
+    for (const m of f.state.userMessages.slice(-2)) {
+      assert.ok(!m.payload.custom_prompt.includes('attached file'))
+    }
   } finally {
     await f.close()
   }
@@ -2362,12 +2369,12 @@ test('a failed instructions upload backs off for 15 min instead of retrying ever
   const logs = []
   try {
     const sessions = createSessionStore()
-    const msgs = [{ role: 'system', content: claudeMdSystem(20) }, { role: 'user', content: 'hi' }]
+    const msgs = [{ role: 'system', content: claudeMdSystem(40) }, { role: 'user', content: 'hi' }]
     const turn = (identity) => handleChatCompletions({
       body: { model: 'fast', stream: true, tools: [fnTool('Read')], messages: msgs },
       outpostMgr: directMgr(f),
       sessions,
-      options: { identity, log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
+      options: { instructionsAttachment: true, identity, log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
     })
 
     // turn 1: upload attempted, fails, system note present
@@ -2419,5 +2426,47 @@ test('toolConvention: json is the default for every mode; tag restores the <tool
         await f.close()
       }
     }
+  }
+})
+
+test('dynamic budget: 25KB preferences with a small system prompt ride the prompt whole, no upload, no note', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const sys = claudeMdSystem(25)
+    const msgs = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const res = await instrTurn(directMgr(f), sessions, calls, msgs) // instructionsAttachment: true via helper
+    const full = await sseFullText(res)
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload — everything fits the budget')
+    const p = f.state.userMessages.at(-1).payload
+    const expected = extractUserInstructionsFull(sys, msgs)
+    assert.ok(byteLen(expected) > 12 * 1024, 'beyond the old fixed cap')
+    assert.ok(p.custom_prompt.includes(expected), 'full 25KB instructions present in custom_prompt')
+    assert.ok(!full.includes('64KB'), 'no truncation note')
+  } finally {
+    await f.close()
+  }
+})
+
+test('dynamic budget: 60KB preferences are capped at the budget with a note; the tool list survives whole', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const sys = claudeMdSystem(60)
+    const msgs = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const res = await instrTurn(directMgr(f), sessions, calls, msgs, { tools: [fnTool('Read'), fnTool('ZZLastTool')], extraOpts: { instructionsAttachment: false } })
+    const full = await sseFullText(res)
+    const p = f.state.userMessages.at(-1).payload
+    const expected = extractUserInstructionsFull(sys, msgs)
+    assert.ok(p.custom_prompt.includes('ZZLastTool'), 'last tool name fully present — clip must not eat the tool list')
+    assert.ok(p.custom_prompt.includes(expected.slice(0, 200)), 'preferences head present')
+    assert.ok(!p.custom_prompt.includes(expected.slice(-200)), 'preferences tail beyond the budget is cut')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'note reports the cut')
+    // head of the preferences comes AFTER the tool list in the prompt
+    assert.ok(p.custom_prompt.indexOf('ZZLastTool') < p.custom_prompt.indexOf(expected.slice(0, 200)), 'tool list precedes preferences')
+  } finally {
+    await f.close()
   }
 })
