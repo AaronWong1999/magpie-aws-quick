@@ -1,7 +1,7 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeQuick, defaultScript } from './helpers/fake-quick.mjs'
-import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, offloadEligible } from '../lib/handler.mjs'
+import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, offloadEligible, resetInstrUploadBackoffForTest } from '../lib/handler.mjs'
 import { createHash } from 'node:crypto'
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
@@ -2334,6 +2334,42 @@ test('a system prompt that fits the frame is never uploaded', async () => {
     assert.equal(p.attachments, undefined)
     assert.ok(!p.custom_prompt.includes('attached file'))
   } finally {
+    await f.close()
+  }
+})
+
+test('a failed instructions upload backs off for 15 min instead of retrying every turn', async () => {
+  resetInstrUploadBackoffForTest()
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  const logs = []
+  try {
+    const sessions = createSessionStore()
+    const msgs = [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }]
+    const turn = (identity) => handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs },
+      outpostMgr: directMgr(f),
+      sessions,
+      options: { identity, log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
+    })
+
+    // turn 1: upload attempted, fails, clip note present
+    const full1 = await sseFullText(await turn('backoff-acct'))
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 1, 'first turn attempts the upload')
+    assert.equal(logs.filter((m) => m.includes('instructions attachment failed')).length, 1, 'failure logged once')
+    assert.ok(full1.includes('系统提示词末尾裁掉约'), 'first turn reports the clip')
+
+    // turn 2, same identity: no new attempt, no new log, still answers
+    const full2 = await sseFullText(await turn('backoff-acct'))
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 1, 'backed-off turn does not re-attempt')
+    assert.equal(logs.filter((m) => m.includes('instructions attachment failed')).length, 1, 'no repeated failure log')
+    assert.ok(full2.includes('answer.'), 'second turn still answers')
+
+    // a different identity is unaffected — its upload is attempted
+    await sseFullText(await turn('backoff-other-acct'))
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 2, 'other identity still attempts')
+  } finally {
+    resetInstrUploadBackoffForTest()
     await f.close()
   }
 })
