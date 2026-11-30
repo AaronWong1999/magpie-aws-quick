@@ -175,3 +175,22 @@ test('notedClips survives a persist/reload round trip and unknown categories are
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('instrHash/instrName survive a persist/reload round trip', async () => {
+  const { mkdtempSync, rmSync } = await import('node:fs')
+  const { tmpdir } = await import('node:os')
+  const path = await import('node:path')
+  const dir = mkdtempSync(path.join(tmpdir(), 'magpie-sess-'))
+  const file = path.join(dir, 'thread-sessions.json')
+  try {
+    const s1 = createSessionStore({ file, ttlMs: 60_000 })
+    s1.set('k1', { threadId: 'thread-abc', instrHash: '0123456789abcdef', instrName: 'instructions.md' })
+    await new Promise((r) => setTimeout(r, 400))
+    const s2 = createSessionStore({ file, ttlMs: 60_000 })
+    const e = s2.take('k1')
+    assert.equal(e?.instrHash, '0123456789abcdef')
+    assert.equal(e?.instrName, 'instructions.md')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

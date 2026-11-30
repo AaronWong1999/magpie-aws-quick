@@ -191,6 +191,11 @@ magpie login aws-quick              # 按提示选择登录方式
   小模型会逐渐退化成纯文本回答（agent 端表现为"没工具"）。每经过这么多
   提醒轮就重发一次完整工具规范重新锚定约定；模型用纯文本回答工具结果时
   会提前强制重锚。`0` 关闭定期重锚。
+- `instructionsAttachment`（默认 `true`）：在 `fast`/`balanced` 下，超出 Quick
+  单帧 64KB 上限的系统提示词会按 thread 上传为 `instructions.md` 文件附件，
+  而不是被裁剪——模型用 Quick 内置的文件工具自行读取，后续轮次持续遵守
+  （已实测验证）。这类 thread 的首轮可能多花几秒钟让 Quick 读文件。
+  设为 `false` 恢复旧的裁剪行为。
 
 ## 常见问题
 

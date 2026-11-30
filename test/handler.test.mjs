@@ -1,7 +1,8 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeQuick, defaultScript } from './helpers/fake-quick.mjs'
-import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels } from '../lib/handler.mjs'
+import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, offloadEligible } from '../lib/handler.mjs'
+import { createHash } from 'node:crypto'
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { OutpostError } from '../lib/outpost.mjs'
@@ -2168,4 +2169,171 @@ test('a turn with no truncation emits no 64KB note', async () => {
   const r = await req({ model: 'fast', stream: true, messages: [{ role: 'user', content: 'hi' }] })
   const full = (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
   assert.ok(!full.includes('64KB'), 'no note without truncation')
+})
+
+// ---------- instructions attachment offload (fast/balanced) ----------
+
+const NEW_POINTER = 'This session’s application instructions are in the attached file instructions.md (it stays in this thread). Read it fully before your first reply and follow it on every turn.'
+const SAME_POINTER = (name) => `This session’s full application instructions are in the file ${name} attached earlier in this thread; follow them on every turn, and re-read it if unsure.`
+const CHANGED_POINTER = (name) => `The application instructions changed; the new full version is attached as ${name}. Read it before replying and follow it from now on.`
+
+const instrTurn = (f, mgr, sessions, calls, messages, { model = 'fast', stream = true, extraOpts = {} } = {}) =>
+  handleChatCompletions({
+    body: { model, stream, messages },
+    outpostMgr: mgr,
+    sessions,
+    options: { identity: 'instr-acct', log: () => {}, fetchImpl: uploadFetch(calls), ...extraOpts },
+  })
+
+const sseFullText = async (r) =>
+  (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+
+test('oversized system offloads to instructions.md, then reuses, then re-uploads on change', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const mgr = directMgr(f)
+    const sys = bigSystemPrompt(73)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+
+    // turn 1: upload instructions.md, new-upload pointer, no system clip note
+    const r1 = await instrTurn(f, mgr, sessions, calls, msgs1)
+    assert.equal(r1.status, 200)
+    const full1 = await sseFullText(r1)
+    const ups = calls.filter((c) => c.url.includes('upload-attachment'))
+    assert.equal(ups.length, 1, 'one file upload on the first turn')
+    assert.equal(Buffer.from(ups[0].init.body).toString('utf8'), sys, 'uploaded bytes are the FULL system text')
+    const p1 = f.state.userMessages.at(-1).payload
+    const fileAtts = (p1.attachments ?? []).filter((a) => a.type === 'file')
+    assert.equal(fileAtts.length, 1)
+    assert.equal(fileAtts[0].name, 'instructions.md')
+    assert.equal(fileAtts[0].mimeType, 'text/markdown')
+    assert.equal(fileAtts[0].attachmentId, 'att-9')
+    assert.ok(p1.custom_prompt.includes(NEW_POINTER), 'new-upload pointer rides custom_prompt')
+    assert.ok(p1.custom_prompt.includes('You are helpful.'), 'system head still rides the frame')
+    assert.ok(!full1.includes('系统提示词'), 'no system clip note when the offload covers the clip')
+    assert.ok(!full1.includes('64KB'), 'no truncation note at all (no other category)')
+
+    // turn 2, same thread, same system: no new upload, same-content pointer, no attachment
+    const a1 = { role: 'assistant', content: 'answer.' }
+    const msgs2 = [...msgs1, a1, { role: 'user', content: 'next' }]
+    const r2 = await instrTurn(f, mgr, sessions, calls, msgs2)
+    assert.equal((await readSse(r2)).length > 0, true)
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 1, 'no new upload for unchanged instructions')
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.thread_id, p1.thread_id, 'second turn reuses the thread')
+    assert.ok(!(p2.attachments ?? []).some((a) => a.type === 'file'), 'no file attachment on the reuse turn')
+    assert.ok(p2.custom_prompt.includes(SAME_POINTER('instructions.md')), 'same-content pointer')
+
+    // turn 3, same thread, instructions content no longer matching the stored
+    // hash: upload instructions-<8hex>.md with the changed pointer. (In
+    // production a genuinely changed system text starts a new scope — the
+    // store mutation here exercises the reused-thread/hash-mismatch decision.)
+    const hash8 = createHash('sha256').update(sys).digest('hex').slice(0, 8)
+    const name2 = `instructions-${hash8}.md`
+    const hit = sessions.findEntry((e) => e.instrHash)
+    const ent = sessions.take(hit.key)
+    sessions.set(hit.key, { ...ent, instrHash: 'stale0000000000' })
+    const msgs3 = [...msgs2, { role: 'assistant', content: 'answer.' }, { role: 'user', content: 'third' }]
+    const r3 = await instrTurn(f, mgr, sessions, calls, msgs3)
+    await sseFullText(r3)
+    const ups2 = calls.filter((c) => c.url.includes('upload-attachment'))
+    assert.equal(ups2.length, 2, 'changed instructions upload again')
+    assert.equal(Buffer.from(ups2[1].init.body).toString('utf8'), sys, 'new upload carries the current full text')
+    const p3 = f.state.userMessages.at(-1).payload
+    assert.equal(p3.thread_id, p1.thread_id, 'third turn still reuses the thread')
+    const fileAtts3 = (p3.attachments ?? []).filter((a) => a.type === 'file')
+    assert.equal(fileAtts3.length, 1)
+    assert.equal(fileAtts3[0].name, name2)
+    assert.ok(p3.custom_prompt.includes(CHANGED_POINTER(name2)), 'changed-content pointer')
+  } finally {
+    await f.close()
+  }
+})
+
+test('instructions upload failure falls back to clipping with the system note', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  const logs = []
+  try {
+    const sessions = createSessionStore()
+    const res = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }] },
+      outpostMgr: directMgr(f),
+      sessions,
+      options: { identity: 'instr-fail-acct', log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
+    })
+    const full = await sseFullText(res)
+    const p = f.state.userMessages.at(-1).payload
+    assert.ok(!(p.attachments ?? []).some((a) => a.type === 'file'), 'no attachment on failure')
+    assert.ok(!p.custom_prompt.includes('attached file'), 'no pointer on failure')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'clip note reported as before')
+    assert.ok(logs.some((m) => m.includes('instructions attachment failed') && m.includes('falling back to clipping')), 'failure logged')
+  } finally {
+    await f.close()
+  }
+})
+
+test('instructionsAttachment: false keeps the old clipping behaviour', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const res = await instrTurn(f, directMgr(f), sessions, calls,
+      [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
+      { extraOpts: { instructionsAttachment: false } })
+    const full = await sseFullText(res)
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload attempted')
+    const p = f.state.userMessages.at(-1).payload
+    assert.ok(!p.custom_prompt.includes('attached file'))
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'clip note still reported')
+  } finally {
+    await f.close()
+  }
+})
+
+test('only fast/balanced offload; advanced and smart never upload (mode rule in offloadEligible)', async () => {
+  for (const mode of ['fast', 'balanced', 'advanced', 'smart']) {
+    for (const withTools of [false, true]) {
+      const f = await startFakeQuick({ script: smallAnswerScript })
+      const calls = []
+      try {
+        const sessions = createSessionStore()
+        const tools = withTools ? [fnTool('Read')] : undefined
+        const smartJsonMode = mode === 'smart' && !!tools
+        const res = await handleChatCompletions({
+          body: {
+            model: mode, stream: false, tools,
+            messages: [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
+          },
+          outpostMgr: directMgr(f),
+          sessions,
+          options: { identity: 'instr-mode-acct', log: () => {}, fetchImpl: uploadFetch(calls) },
+        })
+        await res.json()
+        const attempted = calls.some((c) => c.url.includes('upload-attachment'))
+        assert.equal(attempted, offloadEligible(mode, smartJsonMode), `${mode} tools=${withTools}`)
+      } finally {
+        await f.close()
+      }
+    }
+  }
+})
+
+test('a system prompt that fits the frame is never uploaded', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const res = await instrTurn(f, directMgr(f), sessions, calls,
+      [{ role: 'system', content: 'You are helpful.' }, { role: 'user', content: 'hi' }])
+    await sseFullText(res)
+    assert.equal(calls.length, 0, 'no upload endpoints hit')
+    const p = f.state.userMessages.at(-1).payload
+    assert.equal(p.attachments, undefined)
+    assert.ok(!p.custom_prompt.includes('attached file'))
+  } finally {
+    await f.close()
+  }
 })

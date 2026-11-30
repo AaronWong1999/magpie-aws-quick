@@ -227,6 +227,12 @@ A few plugin options tune request handling (`magpie plugin options aws-quick '{â
   this-many reminder turns the full tool spec is sent again to re-anchor
   the convention; a plain-text answer to tool results forces one early.
   `0` disables the periodic re-anchor.
+- `instructionsAttachment` (default `true`): on `fast`/`balanced`, a system
+  prompt too big for Quick's 64 KB frame is uploaded once per thread as an
+  `instructions.md` file attachment instead of being clipped â€” the model
+  reads it with Quick's built-in file tools and keeps following it on later
+  turns (verified live). The first turn of such a thread may take a few
+  extra seconds while Quick reads the file. `false` keeps the old clipping.
 
 ## FAQ
 
