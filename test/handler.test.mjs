@@ -2470,3 +2470,55 @@ test('dynamic budget: 60KB preferences are capped at the budget with a note; the
     await f.close()
   }
 })
+
+test('rule 4 (no connected device) rides the honest prompt on direct backends only', async () => {
+  const RULE4 = '4. My files live only on my machine.'
+  // direct backend + tools → present
+  {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'fast', stream: false, tools: [fnTool('Read')], messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'rule4-direct-acct', log: () => {} },
+      })
+      await res.json()
+      assert.ok((f.state.userMessages.at(-1).payload.custom_prompt ?? '').includes(RULE4), 'direct backend gets rule 4')
+    } finally {
+      await f.close()
+    }
+  }
+  // local-outpost backend (not direct) → absent: a real device may be attached
+  {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'fast', stream: false, tools: [fnTool('Read')], messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: fakeMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'rule4-outpost-acct', log: () => {} },
+      })
+      await res.json()
+      assert.ok(!(f.state.userMessages.at(-1).payload.custom_prompt ?? '').includes(RULE4), 'local outpost must not get rule 4')
+    } finally {
+      await f.close()
+    }
+  }
+  // no tools → no honest prompt at all → absent even on direct
+  {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    try {
+      const res = await handleChatCompletions({
+        body: { model: 'fast', stream: false, messages: [{ role: 'user', content: 'hi' }] },
+        outpostMgr: directMgr(f),
+        sessions: createSessionStore(),
+        options: { identity: 'rule4-notools-acct', log: () => {} },
+      })
+      await res.json()
+      assert.ok(!(f.state.userMessages.at(-1).payload.custom_prompt ?? '').includes(RULE4), 'no tools, no rule 4')
+    } finally {
+      await f.close()
+    }
+  }
+})
