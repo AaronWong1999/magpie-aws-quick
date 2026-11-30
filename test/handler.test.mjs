@@ -1927,3 +1927,37 @@ test('smart mode preserves CLAUDE.md instructions in custom_prompt while strippi
     await f.close()
   }
 })
+
+test('smart mode streams plain Markdown replies chunk by chunk instead of one flush at the end', async () => {
+  const parts = [
+    'First paragraph of the answer.\n\n',
+    'Second paragraph with **bold** text.\n\n',
+    'Third paragraph:\n\n- one\n- two\n\n',
+    'Final line of prose.\n',
+  ]
+  const f = await startFakeQuick({
+    script: () => [
+      ...parts.map((delta) => ({ type: 'text_delta', payload: { delta } })),
+      { type: 'message_complete', payload: { text: parts.join('') } },
+    ],
+  })
+  try {
+    const r = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'Read', parameters: { type: 'object', properties: {} } } }],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      outpostMgr: fakeMgr(f), options: { identity: 'smart-stream-acct', log: () => {} },
+    })
+    assert.equal(r.status, 200)
+    const events = await readSse(r)
+    const chunks = events.filter((e) => e.choices?.[0]?.delta?.content)
+    assert.ok(chunks.length >= 3, `expected several streamed content chunks, got ${chunks.length}`)
+    const text = chunks.map((c) => c.choices[0].delta.content).join('')
+    assert.equal(text, parts.join(''))
+  } finally {
+    await f.close()
+  }
+})

@@ -319,3 +319,130 @@ test('aliasToolChoice rewrites named OpenAI and Anthropic tool choices', () => {
   )
 })
 
+
+// --- createHonestJsonParser (smart-mode streaming JSON) ---------------------
+
+import { createHonestJsonParser } from '../lib/tools.mjs'
+
+function feedChunks(stream, step) {
+  const p = createHonestJsonParser()
+  let text = ''
+  let pushText = ''
+  const calls = []
+  for (let i = 0; i < stream.length; i += step) {
+    const r = p.push(stream.slice(i, i + step))
+    text += r.text
+    pushText += r.text
+    calls.push(...r.calls)
+  }
+  const end = p.end()
+  text += end.text
+  calls.push(...end.calls)
+  return { text, pushText, calls, end }
+}
+
+function forEachStep(stream, fn) {
+  for (const step of [stream.length, 7, 1]) fn(feedChunks(stream, step), step)
+}
+
+test('honest parser streams plain Markdown out of push() before end()', () => {
+  const stream = 'Here is a long plain Markdown answer.\n\nIt has several paragraphs, some **bold** text, and a list:\n\n- one\n- two\n- three\n\nAnd a final line of prose.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+    assert.ok(pushText.length > stream.length / 2, `step=${step} most text must arrive from push(), got ${pushText.length}/${stream.length}`)
+  })
+})
+
+test('honest parser keeps a Write call whose content contains fences intact', () => {
+  const content = '# Demo\n```bash\nnpm i\n```\n'
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Write', input: { file_path: 'README.md', content } }] })
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(calls.length, 1, `step=${step} one call`)
+    assert.equal(calls[0].name, 'Write')
+    assert.equal(calls[0].arguments.content, content, `step=${step} content preserved exactly`)
+    assert.equal(calls[0].arguments.file_path, 'README.md')
+    assert.ok(!text.includes('need_tool'), `step=${step} no visible JSON`)
+    assert.ok(!text.includes('"file_path"'), `step=${step} no raw JSON text`)
+    assert.equal(end.dropped, undefined)
+  })
+})
+
+test('honest parser emits prose before the tool block as text', () => {
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Read', input: { file_path: '/tmp/a.txt' } }] })
+  const stream = '我来写入文件。\n\n```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(text.trim(), '我来写入文件。', `step=${step} prose visible`)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'Read')
+  })
+})
+
+test('honest parser passes a non-need_tool ```json config example through verbatim', () => {
+  const stream = 'Use this config:\n\n```json\n{"editor":{"tabSize":2},"features":["a","b"]}\n```\n\nThat is all.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+  })
+})
+
+test('honest parser streams a ```python block verbatim, never held', () => {
+  const stream = 'Try this:\n\n```python\nprint("hi")\nfor i in range(3):\n    print(i)\n```\n\nDone.'
+  forEachStep(stream, ({ text, pushText, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} verbatim`)
+    assert.equal(calls.length, 0)
+    assert.equal(end.dropped, undefined)
+    assert.ok(pushText.includes('print("hi")'), `step=${step} python body streams from push()`)
+  })
+})
+
+test('honest parser drops a stream cut mid-block with incomplete JSON', () => {
+  const stream = '```json\n{"status":"need_tool","calls":[{"name":"Write","input":{"file_path":"x","content":"abc'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(end.dropped, 'unterminated', `step=${step}`)
+    assert.equal(end.droppedName, 'Write')
+    assert.equal(calls.length, 0)
+    assert.ok(!text.includes('need_tool'), `step=${step} no raw JSON in text`)
+    assert.ok(!text.includes('"file_path"'), `step=${step} no partial JSON in text`)
+  })
+})
+
+test('honest parser salvages a stream cut after complete JSON but before the closing fence', () => {
+  const json = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Write', input: { file_path: 'a.txt', content: 'hi' } }] })
+  const stream = '```json\n' + json + '\n'
+  forEachStep(stream, ({ calls, end }, step) => {
+    assert.equal(end.dropped, undefined, `step=${step} no drop`)
+    assert.equal(calls.length, 1)
+    assert.equal(calls[0].name, 'Write')
+    assert.equal(calls[0].arguments.content, 'hi')
+  })
+})
+
+test('honest parser handles a bare unfenced need_tool JSON reply', () => {
+  const stream = JSON.stringify({ status: 'need_tool', calls: [{ name: 'Bash', input: { command: 'ls' } }] })
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].name, 'Bash')
+    assert.equal(calls[0].arguments.command, 'ls')
+    assert.ok(!text.includes('need_tool'), `step=${step} no raw JSON text`)
+  })
+})
+
+test('honest parser emits two calls from one block', () => {
+  const json = JSON.stringify({
+    status: 'need_tool',
+    calls: [
+      { name: 'Read', input: { file_path: 'a.txt' } },
+      { name: 'Read', input: { file_path: 'b.txt' } },
+    ],
+  })
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ calls }, step) => {
+    assert.equal(calls.length, 2, `step=${step}`)
+    assert.equal(calls[0].arguments.file_path, 'a.txt')
+    assert.equal(calls[1].arguments.file_path, 'b.txt')
+  })
+})
