@@ -446,3 +446,13 @@ test('honest parser emits two calls from one block', () => {
     assert.equal(calls[1].arguments.file_path, 'b.txt')
   })
 })
+
+test('honest parser flushes a non-tool block that never meets its close instead of dropping it', () => {
+  const stream = '示例：\n```\n{ echo "unbalanced\n```\n后面还有很重要的结论。'
+  forEachStep(stream, ({ text, calls, end }, step) => {
+    assert.equal(text, stream, `step=${step} full text verbatim`)
+    assert.equal(end.dropped, undefined, `step=${step} no drop`)
+    assert.equal(calls.length, 0)
+  })
+})
+

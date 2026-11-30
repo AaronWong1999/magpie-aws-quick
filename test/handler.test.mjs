@@ -1961,3 +1961,60 @@ test('smart mode streams plain Markdown replies chunk by chunk instead of one fl
     await f.close()
   }
 })
+
+test('smart mode dropped-call retry note uses honest-JSON wording and no <tool_call> markers upstream', async () => {
+  let turn = 0
+  const f = await startFakeQuick({
+    script: () => {
+      turn++
+      if (turn === 1) {
+        // need_tool block cut before the closing fence with incomplete JSON
+        const reply = '```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/tmp/a'
+        return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+      }
+      return [{ type: 'text_delta', payload: { delta: 'done.' } }, { type: 'message_complete', payload: { text: 'done.' } }]
+    },
+  })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'smart-dropped-acct', log: () => {} }
+    const tools = [
+      { type: 'function', function: { name: 'Read', description: 'Read a file', parameters: { type: 'object', required: ['file_path'], properties: { file_path: { type: 'string' } } } } },
+    ]
+    const messages = [
+      { role: 'system', content: 'You are Claude Code.\nPrimary working directory: /tmp' },
+      { role: 'user', content: 'Read /tmp/a.txt' },
+    ]
+    const r1 = await handleChatCompletions({
+      body: { model: 'smart', tools, messages },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r1.status, 200)
+    const msg1 = (await r1.json()).choices[0].message
+    // The dropped call surfaces as the placeholder so the client loop continues.
+    assert.equal(msg1.tool_calls?.[0]?.function.name, 'aws_quick_invalid_tool_call')
+
+    const r2 = await handleChatCompletions({
+      body: {
+        model: 'smart',
+        tools,
+        messages: [
+          ...messages,
+          msg1,
+          { role: 'tool', tool_call_id: msg1.tool_calls[0].id, name: 'aws_quick_invalid_tool_call', content: 'Error: no such tool' },
+        ],
+      },
+      outpostMgr: fakeMgr(f), sessions, options: opts,
+    })
+    assert.equal(r2.status, 200)
+    await r2.json()
+    const p2 = f.state.userMessages.at(-1).payload
+    assert.equal(p2.thread_id, f.state.userMessages.at(-2).payload.thread_id, 'reuses the thread')
+    assert.ok(p2.text.includes('was cut off before the JSON block was complete'), 'smart cut-off note present')
+    assert.ok(p2.text.includes('```json need_tool block'), 'points at the honest-JSON convention')
+    assert.ok(!p2.text.includes('<tool_call>'), 'no <tool_call> upstream')
+    assert.ok(!p2.text.includes('</tool_call>'), 'no </tool_call> upstream')
+  } finally {
+    await f.close()
+  }
+})
