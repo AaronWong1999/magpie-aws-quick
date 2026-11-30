@@ -1,8 +1,9 @@
 import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeQuick, defaultScript } from './helpers/fake-quick.mjs'
-import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, offloadEligible, resetInstrUploadBackoffForTest } from '../lib/handler.mjs'
+import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, resetInstrUploadBackoffForTest } from '../lib/handler.mjs'
 import { createHash } from 'node:crypto'
+import { extractUserInstructionsFull } from '../lib/tools.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { OutpostError } from '../lib/outpost.mjs'
@@ -33,7 +34,7 @@ function req(body, extra = {}) {
     body,
     outpostMgr,
     sessions: extra.sessions,
-    options: { identity: 'test-acct', log: () => {} },
+    options: { toolConvention: 'tag', identity: 'test-acct', log: () => {} },
     signal: extra.signal,
   })
 }
@@ -150,7 +151,7 @@ test('images too big for the frame that cannot be uploaded are skipped with a no
       messages: [{ role: 'user', content: [{ type: 'text', text: 'look' }, { type: 'image_url', image_url: { url: `data:image/png;base64,${img}` } }] }],
     },
     outpostMgr,
-    options: { identity: 'test-acct', log: () => {}, fetchImpl: uploadFetch(calls, { failUpload: true }) },
+    options: { toolConvention: 'tag', identity: 'test-acct', log: () => {}, fetchImpl: uploadFetch(calls, { failUpload: true }) },
   })
   await res.json()
   assert.equal(calls.length, 1, 'upload was attempted (every backend uploads now)')
@@ -305,7 +306,7 @@ test('session-key fallback resumes when history is rewritten beyond anchors', as
     body: { model: 'fast', messages },
     outpostMgr,
     sessions,
-    options: { identity: 'sess-acct', sessionKey, log: () => {} },
+    options: { toolConvention: 'tag', identity: 'sess-acct', sessionKey, log: () => {} },
   })
   // turn 1 — seeds hash entry AND session-key entry
   const rep1 = (await (await call([u1], 'magpie-sess-1')).json()).choices[0].message.content
@@ -330,7 +331,7 @@ test('session-key does not leak across different session ids', async () => {
     body: { model: 'fast', messages },
     outpostMgr,
     sessions,
-    options: { identity: 'sess-acct', sessionKey, log: () => {} },
+    options: { toolConvention: 'tag', identity: 'sess-acct', sessionKey, log: () => {} },
   })
   const rep1 = (await (await call([u1], 'sess-A')).json()).choices[0].message.content
   const r2 = await call([
@@ -397,7 +398,7 @@ test('tool_call convention: <tool_call> text becomes OpenAI tool_calls', async (
       },
       outpostMgr: mgr,
       sessions,
-      options: { identity: 'tool-acct' },
+      options: { toolConvention: 'tag', identity: 'tool-acct' },
     })
     assert.equal(res.status, 200)
     const j = await res.json()
@@ -428,7 +429,7 @@ test('tool_call convention: <tool_call> text becomes OpenAI tool_calls', async (
       },
       outpostMgr: mgr,
       sessions,
-      options: { identity: 'tool-acct' },
+      options: { toolConvention: 'tag', identity: 'tool-acct' },
     })
     assert.equal(res2.status, 200)
     await res2.json()
@@ -469,7 +470,7 @@ test('streaming tool_call emits tool_calls deltas then tool_calls finish', async
         messages: [{ role: 'user', content: 'hi' }],
       },
       outpostMgr: mgr,
-      options: { identity: 'stream-tool-acct' },
+      options: { toolConvention: 'tag', identity: 'stream-tool-acct' },
     })
     assert.equal(res.status, 200)
     const text = await res.text()
@@ -500,7 +501,7 @@ test('tool_choice none suppresses preamble', async () => {
         messages: [{ role: 'user', content: 'hi' }],
       },
       outpostMgr: mgr,
-      options: { identity: 'none-acct' },
+      options: { toolConvention: 'tag', identity: 'none-acct' },
     }).then((r) => r.json())
     assert.ok(!f2.state.userMessages.at(-1).payload.text.includes('Client tool calling'))
   } finally {
@@ -525,7 +526,7 @@ test('mid-stream error emits an error chunk then DONE', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: true, messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: mgr,
-      options: { identity: 'err-acct' },
+      options: { toolConvention: 'tag', identity: 'err-acct' },
     })
     assert.equal(res.status, 200)
     const events = await readSse(res)
@@ -550,7 +551,7 @@ test('connect-time error frame fails fast instead of hanging', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: false, messages: [{ role: 'user', content: 'hi' }] },
       outpostMgr: mgr,
-      options: { identity: 'connerr-acct' },
+      options: { toolConvention: 'tag', identity: 'connerr-acct' },
     })
     assert.equal(res.status, 502)
     const j = await res.json()
@@ -581,7 +582,7 @@ test('usage carries Quick cost, context window and resolved model', async () => 
     const res = await handleChatCompletions({
       body: { model: 'smart', messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'usage-acct' },
+      options: { toolConvention: 'tag', identity: 'usage-acct' },
     })
     const json = await res.json()
     assert.equal(json.usage.prompt_tokens, 15)
@@ -641,7 +642,7 @@ test('direct backend uploads a large image and sends the workspace path', async 
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [bigImageMsg()] },
       outpostMgr: directMgr(f),
-      options: { identity: 'upload-acct', fetchImpl: uploadFetch(calls), log: () => {} },
+      options: { toolConvention: 'tag', identity: 'upload-acct', fetchImpl: uploadFetch(calls), log: () => {} },
     })
     assert.equal(res.status, 200)
     await res.json()
@@ -677,7 +678,7 @@ test('failed image upload still answers 200 with a not-delivered note', async ()
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [bigImageMsg()] },
       outpostMgr: directMgr(f),
-      options: { identity: 'upload-fail-acct', fetchImpl: uploadFetch(calls, { failUpload: true }), log: () => {} },
+      options: { toolConvention: 'tag', identity: 'upload-fail-acct', fetchImpl: uploadFetch(calls, { failUpload: true }), log: () => {} },
     })
     assert.equal(res.status, 200)
     await res.json()
@@ -703,7 +704,7 @@ test('local outpost uploads large images too', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [bigImageMsg()] },
       outpostMgr: mgr,
-      options: { identity: 'outpost-upload-acct', fetchImpl: uploadFetch(calls), log: () => {} },
+      options: { toolConvention: 'tag', identity: 'outpost-upload-acct', fetchImpl: uploadFetch(calls), log: () => {} },
     })
     assert.equal(res.status, 200)
     await res.json()
@@ -729,7 +730,7 @@ test('usage across agentic steps reports the latest prompt, not the sum', async 
     const res = await handleChatCompletions({
       body: { model: 'smart', messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'steps-acct' },
+      options: { toolConvention: 'tag', identity: 'steps-acct' },
     })
     const { usage } = await res.json()
     assert.equal(usage.prompt_tokens, 72200, 'latest step context, not 1000+70000+1200+71000')
@@ -759,7 +760,7 @@ test('streaming returns headers after headerWaitMs even while Quick is silent', 
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: true, messages: [{ role: 'user', content: 'hi' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'hdr-acct', headerWaitMs: 100, idleTimeoutMs: 10_000 },
+      options: { toolConvention: 'tag', identity: 'hdr-acct', headerWaitMs: 100, idleTimeoutMs: 10_000 },
     })
     const headerMs = Date.now() - t0
     assert.equal(res.status, 200)
@@ -782,7 +783,7 @@ test('an error event before headerWaitMs still fails with an HTTP status', async
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: true, messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'hdr-err-acct', headerWaitMs: 5_000 },
+      options: { toolConvention: 'tag', identity: 'hdr-err-acct', headerWaitMs: 5_000 },
     })
     assert.equal(res.status, 502)
     const j = await res.json()
@@ -802,12 +803,12 @@ test('tool_start surfaces as [Quick: name] reasoning; showQuickTools:false hides
   })
   try {
     const body = { model: 'fast', messages: [{ role: 'user', content: 'make an image' }] }
-    const res = await handleChatCompletions({ body, outpostMgr: fakeMgr(f), options: { identity: 'qt-acct' } })
+    const res = await handleChatCompletions({ body, outpostMgr: fakeMgr(f), options: { toolConvention: 'tag', identity: 'qt-acct' } })
     assert.equal(res.status, 200)
     const j = await res.json()
     assert.match(j.choices[0].message.reasoning_content ?? '', /\[Quick: generate_image\]/)
 
-    const res2 = await handleChatCompletions({ body, outpostMgr: fakeMgr(f), options: { identity: 'qt-acct', showQuickTools: false } })
+    const res2 = await handleChatCompletions({ body, outpostMgr: fakeMgr(f), options: { toolConvention: 'tag', identity: 'qt-acct', showQuickTools: false } })
     const j2 = await res2.json()
     assert.ok(!j2.choices[0].message.reasoning_content?.includes('[Quick:'), 'showQuickTools:false must hide tool notes')
   } finally {
@@ -826,7 +827,7 @@ test('idle watchdog aborts a silent turn, sends stop_generation, never retries',
     const r1 = await handleChatCompletions({
       body: { model: 'fast', messages: [u1] },
       outpostMgr: fakeMgr(f), sessions,
-      options: { identity: 'wd-acct', idleTimeoutMs: 10_000 },
+      options: { toolConvention: 'tag', identity: 'wd-acct', idleTimeoutMs: 10_000 },
     })
     assert.equal(r1.status, 200)
     const rep1 = (await r1.json()).choices[0].message.content
@@ -835,7 +836,7 @@ test('idle watchdog aborts a silent turn, sends stop_generation, never retries',
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [u1, { role: 'assistant', content: rep1 }, { role: 'user', content: 'second' }] },
       outpostMgr: fakeMgr(f), sessions,
-      options: { identity: 'wd-acct', idleTimeoutMs: 200 },
+      options: { toolConvention: 'tag', identity: 'wd-acct', idleTimeoutMs: 200 },
     })
     const elapsed = Date.now() - t0
     assert.equal(res.status, 503)
@@ -858,7 +859,7 @@ test('client abort during silence ends the turn promptly and sends stop_generati
     const p = handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'abort-acct', idleTimeoutMs: 60_000 },
+      options: { toolConvention: 'tag', identity: 'abort-acct', idleTimeoutMs: 60_000 },
       signal: ac.signal,
     })
     await sleep(200) // let the turn start and go silent
@@ -902,7 +903,7 @@ test('native client call is salvaged as a tool_call; rewrite is cut and Quick is
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'write a file' }], tools: [fnTool('Write')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-acct' },
     })
     assert.equal(res.status, 200)
     const j = await res.json()
@@ -927,7 +928,7 @@ test('native client call salvage works over streaming too', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', stream: true, messages: [{ role: 'user', content: 'write a file' }], tools: [fnTool('Write')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-stream-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-stream-acct' },
     })
     assert.equal(res.status, 200)
     const events = await readSse(res)
@@ -962,7 +963,7 @@ test('two native client calls in one step both become tool_calls', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'do two things' }], tools: [fnTool('Write'), fnTool('Read')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-two-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-two-acct' },
     })
     const j = await res.json()
     assert.equal(j.choices[0].finish_reason, 'tool_calls')
@@ -994,7 +995,7 @@ test('native Quick tool (generate_image) is not salvaged and keeps its [Quick:] 
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'make an image' }], tools: [fnTool('Write')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-native-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-native-acct' },
     })
     const j = await res.json()
     assert.equal(j.choices[0].finish_reason, 'stop')
@@ -1014,7 +1015,7 @@ test('without client tools a native Write call is not converted', async () => {
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'write a file' }] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-notools-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-notools-acct' },
     })
     const j = await res.json()
     assert.equal(j.choices[0].finish_reason, 'stop')
@@ -1037,7 +1038,7 @@ test('client-tool match is case-insensitive but emits the canonical spelling', a
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'write' }], tools: [fnTool('Write')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'salvage-case-acct' },
+      options: { toolConvention: 'tag', identity: 'salvage-case-acct' },
     })
     const j = await res.json()
     assert.equal(j.choices[0].finish_reason, 'tool_calls')
@@ -1065,7 +1066,7 @@ test('after a native salvage, the next reused turn restates the call once, befor
   const mgr = fakeMgr(f) // one outpost → one QuickSocket across all turns
   const sessions = createSessionStore()
   const tools = [fnTool('Write')]
-  const opts = { identity: 'salvage-hist-acct' }
+  const opts = { toolConvention: 'tag', identity: 'salvage-hist-acct' }
   const convo1 = [{ role: 'user', content: 'write a file' }]
   try {
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: convo1, tools }, outpostMgr: mgr, sessions, options: opts })
@@ -1132,7 +1133,7 @@ test('custom_prompt tells Quick not to emit Quick-app UI markup, but not for cod
     const res = await handleChatCompletions({
       body: { model: 'smart', messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: mgr,
-      options: { identity: 'plain-acct' },
+      options: { toolConvention: 'tag', identity: 'plain-acct' },
     })
     assert.equal(res.status, 200)
     const cp = f.state.userMessages.at(-1).payload.custom_prompt
@@ -1156,7 +1157,7 @@ test('direct backend with a device id sends it as outpostId on the socket and th
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [bigImageMsg()] },
       outpostMgr: { ensure: async () => ({ ...base, outpostId: async () => dev }) },
-      options: { identity: 'dev-acct', fetchImpl: uploadFetch(calls), log: () => {} },
+      options: { toolConvention: 'tag', identity: 'dev-acct', fetchImpl: uploadFetch(calls), log: () => {} },
     })
     assert.equal(res.status, 200)
     await res.json()
@@ -1187,7 +1188,7 @@ test('with client tools, custom_prompt keeps the model on its tools after the fo
     const res = await handleChatCompletions({
       body: { model: 'smart', tools, messages: [{ role: 'user', content: 'x' }] },
       outpostMgr: mgr,
-      options: { identity: 'plain-tools-acct' },
+      options: { toolConvention: 'tag', identity: 'plain-tools-acct' },
     })
     assert.equal(res.status, 200)
     const cp = f.state.userMessages.at(-1).payload.custom_prompt
@@ -1216,7 +1217,7 @@ test('<sources> citations are stripped; a broken <tool_call> is reported and res
   const mgr = fakeMgr(f)
   const sessions = createSessionStore()
   const tools = [fnTool('Bash')]
-  const opts = { identity: 'dropped-call-acct' }
+  const opts = { toolConvention: 'tag', identity: 'dropped-call-acct' }
   const convo1 = [{ role: 'user', content: 'run it' }]
   try {
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: convo1, tools }, outpostMgr: mgr, sessions, options: opts })
@@ -1258,7 +1259,7 @@ test('a reused turn cancelled by the client puts the thread back for the next re
   })
   const mgr = fakeMgr(f)
   const sessions = createSessionStore()
-  const opts = { identity: 'restore-acct', idleTimeoutMs: 60_000 }
+  const opts = { toolConvention: 'tag', identity: 'restore-acct', idleTimeoutMs: 60_000 }
   const u1 = { role: 'user', content: 'remember teal' }
   try {
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: [u1] }, outpostMgr: mgr, sessions, options: opts })
@@ -1288,7 +1289,7 @@ test('a tool added mid-session or an effort change keeps the thread; only the ne
   const f = await startFakeQuick({})
   const mgr = fakeMgr(f)
   const sessions = createSessionStore()
-  const opts = { identity: 'toolset-acct' }
+  const opts = { toolConvention: 'tag', identity: 'toolset-acct' }
   const u1 = { role: 'user', content: 'start' }
   try {
     const r1 = await handleChatCompletions({ body: { model: 'fast', reasoning_effort: 'high', tools: [fnTool('Read')], messages: [u1] }, outpostMgr: mgr, sessions, options: opts })
@@ -1333,7 +1334,7 @@ test('two native client calls in one step are both salvaged, even if the first r
     const res = await handleChatCompletions({
       body: { model: 'fast', messages: [{ role: 'user', content: 'edit both' }], tools: [fnTool('Edit')] },
       outpostMgr: fakeMgr(f),
-      options: { identity: 'multi-salvage-acct' },
+      options: { toolConvention: 'tag', identity: 'multi-salvage-acct' },
     })
     const j = await res.json()
     const calls = j.choices[0].message.tool_calls.map((c) => JSON.parse(c.function.arguments).file_path)
@@ -1354,7 +1355,7 @@ test('session-key fallback does not splice one subagent\'s tool results into a s
     body: { model: 'fast', messages, tools },
     outpostMgr: fakeMgr(fake),
     sessions,
-    options: { identity: 'sub-acct', sessionKey: 'cc-session-1', log: () => {} },
+    options: { toolConvention: 'tag', identity: 'sub-acct', sessionKey: 'cc-session-1', log: () => {} },
   })
   // sibling subagent B answers last, so it owns the session-key entry
   await (await call([{ role: 'user', content: 'agent A: read a.py' }])).json()
@@ -1457,7 +1458,7 @@ test('reused thread re-anchors the full tool spec after toolSpecReanchorTurns re
   const f = await startFakeQuick({ script: textOnlyScript })
   const sessions = createSessionStore()
   const tools = [fnTool('Read')]
-  const opts = { identity: 'reanchor-acct', log: () => {}, toolSpecReanchorTurns: 2 }
+  const opts = { toolConvention: 'tag', identity: 'reanchor-acct', log: () => {}, toolSpecReanchorTurns: 2 }
   try {
     const u1 = { role: 'user', content: 'one' }
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: [u1], tools }, outpostMgr: fakeMgr(f), sessions, options: opts })
@@ -1486,7 +1487,7 @@ test('toolSpecReanchorTurns: 0 disables the periodic re-anchor', async () => {
   const f = await startFakeQuick({ script: textOnlyScript })
   const sessions = createSessionStore()
   const tools = [fnTool('Read')]
-  const opts = { identity: 'reanchor-off-acct', log: () => {}, toolSpecReanchorTurns: 0 }
+  const opts = { toolConvention: 'tag', identity: 'reanchor-off-acct', log: () => {}, toolSpecReanchorTurns: 0 }
   try {
     const u1 = { role: 'user', content: 'one' }
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: [u1], tools }, outpostMgr: fakeMgr(f), sessions, options: opts })
@@ -1510,7 +1511,7 @@ test('a plain-text answer to tool results forces a re-anchor on the next turn', 
   const f = await startFakeQuick({ script: textOnlyScript })
   const sessions = createSessionStore()
   const tools = [fnTool('Read')]
-  const opts = { identity: 'reactive-acct', log: () => {}, toolSpecReanchorTurns: 99 }
+  const opts = { toolConvention: 'tag', identity: 'reactive-acct', log: () => {}, toolSpecReanchorTurns: 99 }
   try {
     const u1 = { role: 'user', content: 'read config' }
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: [u1], tools }, outpostMgr: fakeMgr(f), sessions, options: opts })
@@ -1558,7 +1559,7 @@ test('schema-violating arguments ride the next reused turn as corrections', asyn
     type: 'function',
     function: { name: 'Write', description: 'write', parameters: { type: 'object', required: ['file_path', 'content'], properties: { file_path: { type: 'string' }, content: { type: 'string' } } } },
   }]
-  const opts = { identity: 'argfix-acct', log: () => {} }
+  const opts = { toolConvention: 'tag', identity: 'argfix-acct', log: () => {} }
   try {
     const u1 = { role: 'user', content: 'write it' }
     const r1 = await handleChatCompletions({ body: { model: 'fast', messages: [u1], tools }, outpostMgr: fakeMgr(f), sessions, options: opts })
@@ -1596,7 +1597,7 @@ test('advanced gated by plan transparently retries as smart, then downgrades fro
     },
   })
   try {
-    const opts = { identity: 'gated-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'gated-acct', log: () => {} }
     const r1 = await handleChatCompletions({
       body: { model: 'advanced', messages: [{ role: 'user', content: 'hi' }], stream: false },
       outpostMgr: fakeMgr(f), sessions: createSessionStore(), options: opts,
@@ -1624,7 +1625,7 @@ test('advanced failure is not cached when smart also fails', async () => {
     script: () => [{ type: 'error', payload: { message: 'Something went wrong — please try again.' } }],
   })
   try {
-    const opts = { identity: 'all-fail-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'all-fail-acct', log: () => {} }
     const r1 = await handleChatCompletions({
       body: { model: 'advanced', messages: [{ role: 'user', content: 'hi' }], stream: false },
       outpostMgr: fakeMgr(f), sessions: createSessionStore(), options: opts,
@@ -1644,7 +1645,7 @@ test('non-advanced 502s are not retried', async () => {
   try {
     const r1 = await handleChatCompletions({
       body: { model: 'smart', messages: [{ role: 'user', content: 'hi' }], stream: false },
-      outpostMgr: fakeMgr(f), sessions: createSessionStore(), options: { identity: 'plain-502-acct', log: () => {} },
+      outpostMgr: fakeMgr(f), sessions: createSessionStore(), options: { toolConvention: 'tag', identity: 'plain-502-acct', log: () => {} },
     })
     assert.equal(r1.status, 502)
     assert.equal(f.state.userMessages.length, 1, 'exactly one upstream attempt')
@@ -1669,7 +1670,7 @@ test('client web_search is aliased upstream, bridged in custom_prompt, restored 
   })
   try {
     const sessions = createSessionStore()
-    const opts = { identity: 'websearch-alias-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'websearch-alias-acct', log: () => {} }
     const tools = [
       { type: 'function', function: { name: 'web_search', parameters: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } } } },
       { type: 'function', function: { name: 'fetch_content', parameters: { type: 'object', properties: {} } } },
@@ -1743,7 +1744,7 @@ test('web_search alias restores across EOS salvage and native Quick tool_argumen
     },
   })
   try {
-    const opts = { identity: 'websearch-salvage-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'websearch-salvage-acct', log: () => {} }
     const tools = [{ type: 'function', function: { name: 'web_search', parameters: { type: 'object', properties: { query: { type: 'string' } } } } }]
 
     const r1 = await handleChatCompletions({
@@ -1778,7 +1779,7 @@ test('clientWebSearchNote handles WebSearch, non-colliding search tools, unrelat
 
   const f = await startFakeQuick({})
   try {
-    const opts = { identity: 'no-websearch-note-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'no-websearch-note-acct', log: () => {} }
     const nonSearchTools = [{ type: 'function', function: { name: 'fetch_content', parameters: { type: 'object', properties: {} } } }]
     const r1 = await handleChatCompletions({
       body: { model: 'smart', tools: nonSearchTools, messages: [{ role: 'user', content: 'hi' }] },
@@ -2034,7 +2035,7 @@ test('empty upstream turn stays empty and does not pin the thread (#27)', async 
   })
   try {
     const sessions = createSessionStore()
-    const opts = { identity: 'empty-turn-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'empty-turn-acct', log: () => {} }
     const mgr = fakeMgr(f)
     const mk = (stream) => ({
       model: 'fast',
@@ -2068,7 +2069,7 @@ test('truncation note rides at the end of a turn with output, names the clipped 
   const f = await startFakeQuick({ script: smallAnswerScript })
   try {
     const sessions = createSessionStore()
-    const opts = { identity: 'clip-note-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'clip-note-acct', log: () => {} }
     const mgr = fakeMgr(f)
     const sys = bigSystemPrompt(70)
     const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
@@ -2108,7 +2109,7 @@ test('a later turn that newly trims history notes only the history category', as
   const f = await startFakeQuick({ script: smallAnswerScript })
   try {
     const sessions = createSessionStore()
-    const opts = { identity: 'clip-hist-acct', log: () => {} }
+    const opts = { toolConvention: 'tag', identity: 'clip-hist-acct', log: () => {} }
     const mgr = fakeMgr(f)
     const sys = bigSystemPrompt(70)
     const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
@@ -2154,7 +2155,7 @@ test('an oversized tool schema notes 工具定义已精简 at the end of the tur
         tools: [{ type: 'function', function: { name: 'Write', description: 'write', parameters: bigSchema } }],
         messages: [{ role: 'user', content: 'hi' }],
       },
-      outpostMgr: fakeMgr(f), options: { identity: 'clip-tools-acct', log: () => {} },
+      outpostMgr: fakeMgr(f), options: { toolConvention: 'tag', identity: 'clip-tools-acct', log: () => {} },
     })
     const full = (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
     assert.ok(full.includes('工具定义已精简'), 'tools category noted')
@@ -2171,76 +2172,99 @@ test('a turn with no truncation emits no 64KB note', async () => {
   assert.ok(!full.includes('64KB'), 'no note without truncation')
 })
 
-// ---------- instructions attachment offload (fast/balanced) ----------
+// ---------- instructions attachment offload (content-based, json mode) ----------
 
 const NEW_POINTER = 'This session’s application instructions are in the attached file instructions.md (it stays in this thread). Read it fully before your first reply and follow it on every turn.'
 const SAME_POINTER = (name) => `This session’s full application instructions are in the file ${name} attached earlier in this thread; follow them on every turn, and re-read it if unsure.`
 const CHANGED_POINTER = (name) => `The application instructions changed; the new full version is attached as ${name}. Read it before replying and follow it from now on.`
 
-const instrTurn = (f, mgr, sessions, calls, messages, { model = 'fast', stream = true, extraOpts = {} } = {}) =>
+// A Claude-Code-shaped system prompt whose CLAUDE.md content extracts to ~kb bytes.
+const claudeMdSystem = (kb) => {
+  let body = ''
+  for (let i = 0; body.length < kb * 1024; i++) body += `- rule number ${i}: obey every rule in this file; filler filler filler filler${i}\n`
+  return 'You are Claude Code.\nPrimary working directory: D:/proj\nPlatform: win32\n\nContents of D:/proj/CLAUDE.md:\n\n' + body
+}
+
+const instrTurn = (mgr, sessions, calls, messages, { model = 'fast', stream = true, tools, extraOpts = {}, identity = 'instr-acct' } = {}) =>
   handleChatCompletions({
-    body: { model, stream, messages },
+    body: { model, stream, messages, tools: tools ?? [fnTool('Read')] },
     outpostMgr: mgr,
     sessions,
-    options: { identity: 'instr-acct', log: () => {}, fetchImpl: uploadFetch(calls), ...extraOpts },
+    options: { identity, log: () => {}, fetchImpl: uploadFetch(calls), ...extraOpts },
   })
 
 const sseFullText = async (r) =>
   (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
 
-test('oversized system offloads to instructions.md, then reuses, then re-uploads on change', async () => {
+for (const mode of ['fast', 'smart']) {
+  test(`json mode (${mode}): oversized user instructions offload to instructions.md with no system note`, async () => {
+    const f = await startFakeQuick({ script: smallAnswerScript })
+    const calls = []
+    try {
+      const sessions = createSessionStore()
+      const sys = claudeMdSystem(20)
+      const msgs = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+      const r1 = await instrTurn(directMgr(f), sessions, calls, msgs, { model: mode })
+      assert.equal(r1.status, 200)
+      const full1 = await sseFullText(r1)
+      const ups = calls.filter((c) => c.url.includes('upload-attachment'))
+      assert.equal(ups.length, 1, 'one file upload on the first turn')
+      const expected = extractUserInstructionsFull(sys, msgs)
+      assert.ok(byteLen(expected) > 12 * 1024, 'extracted instructions exceed the 12KB cap')
+      assert.equal(Buffer.from(ups[0].init.body).toString('utf8'), expected, 'uploaded bytes are the FULL extracted instructions')
+      const p1 = f.state.userMessages.at(-1).payload
+      const fileAtts = (p1.attachments ?? []).filter((a) => a.type === 'file')
+      assert.equal(fileAtts.length, 1)
+      assert.equal(fileAtts[0].name, 'instructions.md')
+      assert.equal(fileAtts[0].mimeType, 'text/markdown')
+      assert.ok(p1.custom_prompt.includes(NEW_POINTER), 'new-upload pointer rides custom_prompt')
+      // the first 12 KB stay in the honest prompt; the tail beyond the cap does not
+      const promptText = `${p1.system_prompt ?? ''}\n${p1.custom_prompt ?? ''}`
+      assert.ok(promptText.includes(expected.slice(0, 200)), 'instructions head still rides the prompt')
+      assert.ok(!promptText.includes(expected.slice(-200)), 'instructions tail beyond the cap is not in the prompt')
+      assert.ok(!full1.includes('系统提示词'), 'no system clip note when the offload covers the cut')
+      assert.ok(!full1.includes('64KB'), 'no truncation note at all (no other category)')
+    } finally {
+      await f.close()
+    }
+  })
+}
+
+test('json mode: oversized instructions reuse the thread file, then re-upload on hash mismatch', async () => {
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
   try {
     const sessions = createSessionStore()
     const mgr = directMgr(f)
-    const sys = bigSystemPrompt(73)
+    const sys = claudeMdSystem(20)
     const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
-
-    // turn 1: upload instructions.md, new-upload pointer, no system clip note
-    const r1 = await instrTurn(f, mgr, sessions, calls, msgs1)
-    assert.equal(r1.status, 200)
-    const full1 = await sseFullText(r1)
-    const ups = calls.filter((c) => c.url.includes('upload-attachment'))
-    assert.equal(ups.length, 1, 'one file upload on the first turn')
-    assert.equal(Buffer.from(ups[0].init.body).toString('utf8'), sys, 'uploaded bytes are the FULL system text')
+    const r1 = await instrTurn(mgr, sessions, calls, msgs1)
+    await sseFullText(r1)
     const p1 = f.state.userMessages.at(-1).payload
-    const fileAtts = (p1.attachments ?? []).filter((a) => a.type === 'file')
-    assert.equal(fileAtts.length, 1)
-    assert.equal(fileAtts[0].name, 'instructions.md')
-    assert.equal(fileAtts[0].mimeType, 'text/markdown')
-    assert.equal(fileAtts[0].attachmentId, 'att-9')
-    assert.ok(p1.custom_prompt.includes(NEW_POINTER), 'new-upload pointer rides custom_prompt')
-    assert.ok(p1.custom_prompt.includes('You are helpful.'), 'system head still rides the frame')
-    assert.ok(!full1.includes('系统提示词'), 'no system clip note when the offload covers the clip')
-    assert.ok(!full1.includes('64KB'), 'no truncation note at all (no other category)')
 
-    // turn 2, same thread, same system: no new upload, same-content pointer, no attachment
+    // turn 2, same thread, same instructions: no new upload, same-content pointer, no attachment
     const a1 = { role: 'assistant', content: 'answer.' }
     const msgs2 = [...msgs1, a1, { role: 'user', content: 'next' }]
-    const r2 = await instrTurn(f, mgr, sessions, calls, msgs2)
-    assert.equal((await readSse(r2)).length > 0, true)
+    const r2 = await instrTurn(mgr, sessions, calls, msgs2)
+    await sseFullText(r2)
     assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 1, 'no new upload for unchanged instructions')
     const p2 = f.state.userMessages.at(-1).payload
     assert.equal(p2.thread_id, p1.thread_id, 'second turn reuses the thread')
     assert.ok(!(p2.attachments ?? []).some((a) => a.type === 'file'), 'no file attachment on the reuse turn')
     assert.ok(p2.custom_prompt.includes(SAME_POINTER('instructions.md')), 'same-content pointer')
 
-    // turn 3, same thread, instructions content no longer matching the stored
-    // hash: upload instructions-<8hex>.md with the changed pointer. (In
-    // production a genuinely changed system text starts a new scope — the
-    // store mutation here exercises the reused-thread/hash-mismatch decision.)
-    const hash8 = createHash('sha256').update(sys).digest('hex').slice(0, 8)
+    // turn 3, hash mismatch on a reused thread: instructions-<8hex>.md + changed pointer
+    const expected = extractUserInstructionsFull(sys, msgs1)
+    const hash8 = createHash('sha256').update(expected).digest('hex').slice(0, 8)
     const name2 = `instructions-${hash8}.md`
     const hit = sessions.findEntry((e) => e.instrHash)
     const ent = sessions.take(hit.key)
     sessions.set(hit.key, { ...ent, instrHash: 'stale0000000000' })
     const msgs3 = [...msgs2, { role: 'assistant', content: 'answer.' }, { role: 'user', content: 'third' }]
-    const r3 = await instrTurn(f, mgr, sessions, calls, msgs3)
+    const r3 = await instrTurn(mgr, sessions, calls, msgs3)
     await sseFullText(r3)
     const ups2 = calls.filter((c) => c.url.includes('upload-attachment'))
-    assert.equal(ups2.length, 2, 'changed instructions upload again')
-    assert.equal(Buffer.from(ups2[1].init.body).toString('utf8'), sys, 'new upload carries the current full text')
+    assert.equal(ups2.length, 2, 'hash mismatch uploads again')
     const p3 = f.state.userMessages.at(-1).payload
     assert.equal(p3.thread_id, p1.thread_id, 'third turn still reuses the thread')
     const fileAtts3 = (p3.attachments ?? []).filter((a) => a.type === 'file')
@@ -2252,14 +2276,16 @@ test('oversized system offloads to instructions.md, then reuses, then re-uploads
   }
 })
 
-test('instructions upload failure falls back to clipping with the system note', async () => {
+test('instructions upload failure falls back with the system note (json mode)', async () => {
+  resetInstrUploadBackoffForTest()
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
   const logs = []
   try {
     const sessions = createSessionStore()
+    const sys = claudeMdSystem(20)
     const res = await handleChatCompletions({
-      body: { model: 'fast', stream: true, messages: [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }] },
+      body: { model: 'fast', stream: true, tools: [fnTool('Read')], messages: [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }] },
       outpostMgr: directMgr(f),
       sessions,
       options: { identity: 'instr-fail-acct', log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
@@ -2268,71 +2294,62 @@ test('instructions upload failure falls back to clipping with the system note', 
     const p = f.state.userMessages.at(-1).payload
     assert.ok(!(p.attachments ?? []).some((a) => a.type === 'file'), 'no attachment on failure')
     assert.ok(!p.custom_prompt.includes('attached file'), 'no pointer on failure')
-    assert.ok(full.includes('系统提示词末尾裁掉约'), 'clip note reported as before')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'system note reported when the offload did not happen')
     assert.ok(logs.some((m) => m.includes('instructions attachment failed') && m.includes('falling back to clipping')), 'failure logged')
   } finally {
+    resetInstrUploadBackoffForTest()
     await f.close()
   }
 })
 
-test('instructionsAttachment: false keeps the old clipping behaviour', async () => {
+test('instructionsAttachment: false keeps the in-prompt cap behaviour', async () => {
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
   try {
     const sessions = createSessionStore()
-    const res = await instrTurn(f, directMgr(f), sessions, calls,
-      [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
+    const res = await instrTurn(directMgr(f), sessions, calls,
+      [{ role: 'system', content: claudeMdSystem(20) }, { role: 'user', content: 'hi' }],
       { extraOpts: { instructionsAttachment: false } })
     const full = await sseFullText(res)
     assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload attempted')
     const p = f.state.userMessages.at(-1).payload
     assert.ok(!p.custom_prompt.includes('attached file'))
-    assert.ok(full.includes('系统提示词末尾裁掉约'), 'clip note still reported')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'system note reported when disabled')
   } finally {
     await f.close()
   }
 })
 
-test('only fast/balanced offload; advanced and smart never upload (mode rule in offloadEligible)', async () => {
-  for (const mode of ['fast', 'balanced', 'advanced', 'smart']) {
-    for (const withTools of [false, true]) {
-      const f = await startFakeQuick({ script: smallAnswerScript })
-      const calls = []
-      try {
-        const sessions = createSessionStore()
-        const tools = withTools ? [fnTool('Read')] : undefined
-        const smartJsonMode = mode === 'smart' && !!tools
-        const res = await handleChatCompletions({
-          body: {
-            model: mode, stream: false, tools,
-            messages: [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
-          },
-          outpostMgr: directMgr(f),
-          sessions,
-          options: { identity: 'instr-mode-acct', log: () => {}, fetchImpl: uploadFetch(calls) },
-        })
-        await res.json()
-        const attempted = calls.some((c) => c.url.includes('upload-attachment'))
-        assert.equal(attempted, offloadEligible(mode, smartJsonMode), `${mode} tools=${withTools}`)
-      } finally {
-        await f.close()
-      }
-    }
-  }
-})
-
-test('a system prompt that fits the frame is never uploaded', async () => {
+test('user instructions within the 12KB cap are never uploaded', async () => {
   const f = await startFakeQuick({ script: smallAnswerScript })
   const calls = []
   try {
     const sessions = createSessionStore()
-    const res = await instrTurn(f, directMgr(f), sessions, calls,
-      [{ role: 'system', content: 'You are helpful.' }, { role: 'user', content: 'hi' }])
+    const res = await instrTurn(directMgr(f), sessions, calls,
+      [{ role: 'system', content: claudeMdSystem(8) }, { role: 'user', content: 'hi' }])
     await sseFullText(res)
     assert.equal(calls.length, 0, 'no upload endpoints hit')
     const p = f.state.userMessages.at(-1).payload
     assert.equal(p.attachments, undefined)
     assert.ok(!p.custom_prompt.includes('attached file'))
+  } finally {
+    await f.close()
+  }
+})
+
+test('no-tools requests never offload, even with a 73KB system prompt on fast', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  const calls = []
+  try {
+    const sessions = createSessionStore()
+    const res = await instrTurn(directMgr(f), sessions, calls,
+      [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
+      { tools: [] })
+    const full = await sseFullText(res)
+    assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 0, 'no upload without tools')
+    const p = f.state.userMessages.at(-1).payload
+    assert.ok(!p.custom_prompt.includes('attached file'), 'no pointer')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'plain clipping with the note as before')
   } finally {
     await f.close()
   }
@@ -2345,19 +2362,19 @@ test('a failed instructions upload backs off for 15 min instead of retrying ever
   const logs = []
   try {
     const sessions = createSessionStore()
-    const msgs = [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }]
+    const msgs = [{ role: 'system', content: claudeMdSystem(20) }, { role: 'user', content: 'hi' }]
     const turn = (identity) => handleChatCompletions({
-      body: { model: 'fast', stream: true, messages: msgs },
+      body: { model: 'fast', stream: true, tools: [fnTool('Read')], messages: msgs },
       outpostMgr: directMgr(f),
       sessions,
       options: { identity, log: (m) => logs.push(m), fetchImpl: uploadFetch(calls, { failUpload: true }) },
     })
 
-    // turn 1: upload attempted, fails, clip note present
+    // turn 1: upload attempted, fails, system note present
     const full1 = await sseFullText(await turn('backoff-acct'))
     assert.equal(calls.filter((c) => c.url.includes('upload-attachment')).length, 1, 'first turn attempts the upload')
     assert.equal(logs.filter((m) => m.includes('instructions attachment failed')).length, 1, 'failure logged once')
-    assert.ok(full1.includes('系统提示词末尾裁掉约'), 'first turn reports the clip')
+    assert.ok(full1.includes('系统提示词末尾裁掉约'), 'first turn reports the cut')
 
     // turn 2, same identity: no new attempt, no new log, still answers
     const full2 = await sseFullText(await turn('backoff-acct'))
@@ -2371,5 +2388,36 @@ test('a failed instructions upload backs off for 15 min instead of retrying ever
   } finally {
     resetInstrUploadBackoffForTest()
     await f.close()
+  }
+})
+
+test('toolConvention: json is the default for every mode; tag restores the <tool_call> preamble', async () => {
+  for (const mode of ['fast', 'balanced', 'smart', 'advanced']) {
+    for (const convention of ['json', 'tag']) {
+      const f = await startFakeQuick({ script: smallAnswerScript })
+      try {
+        const sessions = createSessionStore()
+        const res = await handleChatCompletions({
+          body: { model: mode, stream: false, tools: [fnTool('Read')], messages: [{ role: 'user', content: 'hi' }] },
+          outpostMgr: fakeMgr(f),
+          sessions,
+          options: {
+            identity: `convention-${mode}-${convention}-acct`, log: () => {},
+            ...(convention === 'tag' ? { toolConvention: 'tag' } : {}),
+          },
+        })
+        await res.json()
+        const p = f.state.userMessages.at(-1).payload
+        if (convention === 'json') {
+          assert.ok((p.custom_prompt ?? '').includes('need_tool'), `${mode}: honest JSON prompt rides the frame`)
+          assert.ok(!(p.custom_prompt ?? '').includes('<tool_call>'), `${mode}: no tag convention in JSON mode`)
+          assert.ok(!(p.text ?? '').includes('<tool_call>'), `${mode}: no <tool_call> preamble in the text`)
+        } else {
+          assert.ok((p.text ?? '').includes('<tool_call>'), `${mode}: tag convention preamble in the text`)
+        }
+      } finally {
+        await f.close()
+      }
+    }
   }
 })

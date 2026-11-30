@@ -456,3 +456,63 @@ test('honest parser flushes a non-tool block that never meets its close instead 
   })
 })
 
+
+// --- repairInvalidEscapes + Windows paths ------------------------------------
+
+import { repairInvalidEscapes, buildHonestJsonPrompt } from '../lib/tools.mjs'
+
+const BS = String.fromCharCode(92)
+
+test('repairInvalidEscapes doubles backslashes that start no valid escape', () => {
+  const bad = `{"file_path": "D:${BS}Mimir${BS}package.json"}`
+  assert.equal(JSON.parse(repairInvalidEscapes(bad)).file_path, `D:${BS}Mimir${BS}package.json`)
+})
+
+test('repairInvalidEscapes leaves valid escapes and valid JSON byte-identical', () => {
+  const valid = `{"file_path": "D:${BS}${BS}Mimir", "other": "a${BS}n${BS}t${BS}"b${BS}u0041"}`
+  assert.equal(repairInvalidEscapes(valid), valid, 'valid JSON never changes')
+  assert.equal(JSON.parse(repairInvalidEscapes(valid)).file_path, `D:${BS}Mimir`)
+})
+
+test('repairInvalidEscapes repairs a bad unicode escape to a literal backslash', () => {
+  const bad = `{"x": "a${BS}u12zz"}`
+  assert.equal(JSON.parse(repairInvalidEscapes(bad)).x, `a${BS}u12zz`)
+})
+
+test('repairInvalidEscapes never touches text outside string literals', () => {
+  const outside = `${BS}Mimir${BS}not-a-string {"x": 1}`
+  assert.equal(repairInvalidEscapes(outside), outside)
+})
+
+test('honest parser recovers a need_tool call with a single-backslash Windows path', () => {
+  const json = `{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"D:${BS}Mimir${BS}package.json"}}]}`
+  const stream = '```json\n' + json + '\n```\n'
+  forEachStep(stream, ({ text, calls }, step) => {
+    assert.equal(calls.length, 1, `step=${step}`)
+    assert.equal(calls[0].arguments.file_path, `D:${BS}Mimir${BS}package.json`, `step=${step} exact path`)
+    assert.ok(!text.includes('need_tool'), `step=${step} nothing shown as text`)
+  })
+})
+
+test('tag parser recovers a call with a single-backslash Windows path', () => {
+  const json = `{"name":"Write","arguments":{"file_path":"D:${BS}proj${BS}a.txt","content":"x"}}`
+  const stream = `<tool_call>${json}</tool_call>`
+  const p = createToolCallParser()
+  p.push(stream)
+  const end = p.end()
+  const calls = [...p.calls]
+  calls.push(...end.calls)
+  assert.equal(calls.length, 1)
+  assert.equal(calls[0].arguments.file_path, `D:${BS}proj${BS}a.txt`)
+})
+
+test('buildHonestJsonPrompt renders the cwd with forward slashes and the path rule', () => {
+  const prompt = buildHonestJsonPrompt(
+    [{ name: 'Read', description: 'read', parameters: { type: 'object' } }],
+    `You are Claude Code.\nPrimary working directory: D:${BS}Mimir${BS}sub\nPlatform: win32`,
+    [],
+  )
+  assert.ok(prompt.includes('Working directory: D:/Mimir/sub'), 'cwd forward slashes')
+  assert.ok(!prompt.includes(`Working directory: D:${BS}Mimir`), 'no backslash cwd')
+  assert.ok(prompt.includes('3. Inside the JSON, write file paths with forward slashes (e.g. "D:/project/src/app.ts"), never backslashes.'), 'rule 3 line')
+})
