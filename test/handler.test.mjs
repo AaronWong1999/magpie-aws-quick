@@ -2018,3 +2018,154 @@ test('smart mode dropped-call retry note uses honest-JSON wording and no <tool_c
     await f.close()
   }
 })
+
+// ---------- empty-turn notes / truncation categories (#27) ------------------
+
+const bigSystemPrompt = (kb) => 'You are helpful.\n' + 'x'.repeat(kb * 1024)
+const smallAnswerScript = () => [
+  { type: 'text_delta', payload: { delta: 'answer.' } },
+  { type: 'message_complete', payload: { text: 'answer.' } },
+]
+
+test('empty upstream turn stays empty and does not pin the thread (#27)', async () => {
+  const f = await startFakeQuick({
+    script: () => [{ type: 'message_complete', payload: { text: '' } }],
+  })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'empty-turn-acct', log: () => {} }
+    const mgr = fakeMgr(f)
+    const mk = (stream) => ({
+      model: 'fast',
+      stream,
+      messages: [{ role: 'system', content: bigSystemPrompt(73) }, { role: 'user', content: 'hi' }],
+    })
+    const r1 = await handleChatCompletions({ body: mk(true), outpostMgr: mgr, sessions, options: opts })
+    assert.equal(r1.status, 200)
+    const events = await readSse(r1)
+    assert.equal(events.filter((e) => e.choices?.[0]?.delta?.content).length, 0, 'no non-empty content delta')
+    const lastChoice = events.filter((e) => e.choices?.length).at(-1)
+    assert.equal(lastChoice.choices[0].finish_reason, 'stop')
+
+    const r1b = await handleChatCompletions({ body: mk(false), outpostMgr: mgr, sessions, options: opts })
+    assert.equal(r1b.status, 200)
+    assert.equal((await r1b.json()).choices[0].message.content, '')
+
+    // A re-ask with the same messages must NOT re-enter the dead thread.
+    const r2 = await handleChatCompletions({ body: mk(true), outpostMgr: mgr, sessions, options: opts })
+    await r2.text()
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.equal(ids.length, 3)
+    assert.notEqual(ids[2], ids[0], 'second request starts a fresh thread')
+    assert.notEqual(ids[1], ids[0])
+  } finally {
+    await f.close()
+  }
+})
+
+test('truncation note rides at the end of a turn with output, names the clipped system prompt once per thread', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'clip-note-acct', log: () => {} }
+    const mgr = fakeMgr(f)
+    const sys = bigSystemPrompt(70)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs1 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    assert.equal(r1.status, 200)
+    const ev1 = await readSse(r1)
+    const contentChunks = ev1.filter((e) => e.choices?.[0]?.delta?.content)
+    const full = contentChunks.map((c) => c.choices[0].delta.content).join('')
+    const noteMatches = full.match(/系统提示词末尾裁掉约 \d+\.\dKB/g)
+    assert.equal(noteMatches?.length, 1, 'system clip note appears exactly once')
+    assert.ok(full.includes('[quick] 超过 Quick 单帧 64KB 上限：'), 'note prefix')
+    assert.ok(full.indexOf('answer.') < full.indexOf('系统提示词末尾裁掉约'), 'note rides at the END of the content')
+    assert.ok(!full.includes('工具定义已精简') && !full.includes('较早的对话或工具结果已截断'), 'only the system category')
+
+    // Same thread, same oversized system: the note does not repeat.
+    const a1 = { role: 'assistant', content: 'answer.' }
+    const msgs2 = [...msgs1, a1, { role: 'user', content: 'next question' }]
+    const r2 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs2 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev2 = await readSse(r2)
+    const full2 = ev2.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    assert.ok(!full2.includes('64KB'), 'no note on the reused thread')
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.equal(ids[1], ids[0], 'second turn reuses the thread')
+    return { f, sessions, opts, mgr, sys, msgs2 }
+  } finally {
+    await f.close()
+  }
+})
+
+test('a later turn that newly trims history notes only the history category', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const sessions = createSessionStore()
+    const opts = { identity: 'clip-hist-acct', log: () => {} }
+    const mgr = fakeMgr(f)
+    const sys = bigSystemPrompt(70)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const turn = (messages) => handleChatCompletions({
+      body: { model: 'fast', stream: true, tools: [fnTool('Read')], messages },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const sseText = async (r) => (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+
+    const full1 = sseText(await turn(msgs1))
+    assert.ok((await full1).includes('系统提示词末尾裁掉约'), 'turn 1 notes the system clip')
+    const a1 = { role: 'assistant', content: 'answer.' }
+    const msgs2 = [...msgs1, a1, { role: 'user', content: 'q2' }]
+    const full2 = await sseText(await turn(msgs2))
+    assert.ok(!full2.includes('64KB'), 'turn 2 quiet')
+
+    // Turn 3: a huge tool result forces history/delta trimming on the same thread.
+    const a2 = { role: 'assistant', content: 'answer.' }
+    const big = 'R'.repeat(50 * 1024)
+    const msgs3 = [...msgs2, a2, { role: 'tool', tool_call_id: 'c1', name: 'Read', content: big }]
+    const full3 = await sseText(await turn(msgs3))
+    assert.ok(full3.includes('较早的对话或工具结果已截断'), 'history category noted')
+    assert.ok(!full3.includes('系统提示词末尾裁掉约'), 'system category not repeated')
+    assert.ok(!full3.includes('工具定义已精简'), 'tools category absent')
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.ok(ids[1] === ids[0] && ids[2] === ids[0], 'all turns share the thread')
+  } finally {
+    await f.close()
+  }
+})
+
+test('an oversized tool schema notes 工具定义已精简 at the end of the turn', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const bigSchema = {
+      type: 'object',
+      properties: Object.fromEntries(Array.from({ length: 150 }, (_, i) => [`a_very_long_parameter_name_${i}`, { type: 'string' }])),
+    }
+    const r = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        stream: true,
+        tools: [{ type: 'function', function: { name: 'Write', description: 'write', parameters: bigSchema } }],
+        messages: [{ role: 'user', content: 'hi' }],
+      },
+      outpostMgr: fakeMgr(f), options: { identity: 'clip-tools-acct', log: () => {} },
+    })
+    const full = (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    assert.ok(full.includes('工具定义已精简'), 'tools category noted')
+    assert.ok(full.indexOf('answer.') < full.indexOf('工具定义已精简'), 'note rides at the end')
+    assert.ok(!full.includes('较早的对话或工具结果已截断'), 'no history category')
+  } finally {
+    await f.close()
+  }
+})
+
+test('a turn with no truncation emits no 64KB note', async () => {
+  const r = await req({ model: 'fast', stream: true, messages: [{ role: 'user', content: 'hi' }] })
+  const full = (await readSse(r)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+  assert.ok(!full.includes('64KB'), 'no note without truncation')
+})
