@@ -2522,3 +2522,58 @@ test('rule 4 (no connected device) rides the honest prompt on direct backends on
     }
   }
 })
+
+test('JSON path canonicalizes tool names to the client spelling (#36 regression)', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = '```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"file_path":"/tmp/a.txt"}}]}\n```'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        tools: [{ type: 'function', function: { name: 'read', description: 'read a file', parameters: { type: 'object', required: ['file_path'], properties: { file_path: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'read it' }],
+      },
+      outpostMgr: fakeMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'canon-name-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const msg = (await res.json()).choices[0].message
+    assert.equal(msg.tool_calls.length, 1)
+    assert.equal(msg.tool_calls[0].function.name, 'read', 'emitted name keeps the exact client spelling')
+    assert.deepEqual(JSON.parse(msg.tool_calls[0].function.arguments), { file_path: '/tmp/a.txt' })
+  } finally {
+    await f.close()
+  }
+})
+
+test('JSON path restores the web_search alias (client_web_search → web_search)', async () => {
+  const f = await startFakeQuick({
+    script: () => {
+      const reply = '```json\n{"status":"need_tool","calls":[{"name":"client_web_search","input":{"query":"node 24"}}]}\n```'
+      return [{ type: 'text_delta', payload: { delta: reply } }, { type: 'message_complete', payload: { text: reply } }]
+    },
+  })
+  try {
+    const res = await handleChatCompletions({
+      body: {
+        model: 'fast',
+        tools: [{ type: 'function', function: { name: 'web_search', parameters: { type: 'object', required: ['query'], properties: { query: { type: 'string' } } } } }],
+        messages: [{ role: 'user', content: 'search latest release' }],
+      },
+      outpostMgr: fakeMgr(f),
+      sessions: createSessionStore(),
+      options: { identity: 'ws-json-alias-acct', log: () => {} },
+    })
+    assert.equal(res.status, 200)
+    const msg = (await res.json()).choices[0].message
+    assert.equal(msg.tool_calls.length, 1)
+    assert.equal(msg.tool_calls[0].function.name, 'web_search', 'upstream alias restored to the client name')
+  } finally {
+    await f.close()
+  }
+})
