@@ -11,10 +11,6 @@ An OpenCode / [magpie](https://github.com/yetone/magpie) provider plugin
 Gemini CLI, OpenCode, pi and others. Sign in through the browser (OAuth) or
 reuse the Quick desktop app's login.
 
-> Unofficial community plugin for personal use and protocol interoperability
-> with your own account. Not affiliated with or endorsed by Amazon/AWS. See
-> [Disclaimer](#disclaimer).
-
 ## Architecture
 
 ```
@@ -86,7 +82,7 @@ Agent ──(Anthropic / Responses / Chat / Gemini)──▶ magpie gateway 127.
       ──(OpenAI Chat Completions)──▶ this plugin's fetch ──▶ wss://<qbs-cell>/streaming/quickwork-chat-bidirectional-stream
 ```
 
-The key point: **no packet capture, no proxy, no app patching**. The Amazon
+The key point: **it reuses what the desktop app already ships, and nothing is intercepted or modified**. The Amazon
 Quick desktop app already bundles a Python backend (`quickwork-agent`, packed
 in `resources/agent.zip`). Run standalone with `--outpost-only`, it exposes
 local endpoints — `/health`, `/auth/status`, `/auth/sncs-session`,
@@ -188,14 +184,12 @@ maps to `thinking_effort`: `off/low/medium/high/max`.
 
 ## Disclaimer
 
-This is an unofficial community plugin for personal use and protocol
-interoperability with your own Amazon Quick account. It is not affiliated
-with, endorsed by or supported by Amazon/AWS. It talks to the Quick desktop
-client's internal WebSocket protocol rather than a public API, so it may
-stop working whenever Quick changes. You are responsible for making sure
-your use complies with the AWS terms that apply to your account; AWS may
-restrict accounts it considers to be in breach. Provided as is, without
-warranty (MIT).
+An engineering research plugin for personal use and protocol
+interoperability with your own Amazon Quick account. Not affiliated with or
+endorsed by Amazon/AWS. It uses the same protocol as the Quick desktop
+client, which is not a published API and may change at any time. Please make
+sure your use complies with the AWS terms that apply to your account.
+Provided as is, without warranty (MIT).
 
 ## Install
 
@@ -414,8 +408,8 @@ npm test          # node --test test/*.test.mjs (fake WS server, no real account
 node _research/smoke-plugin.mjs fast   # live smoke (needs Quick signed in locally)
 ```
 
-Protocol details in [PROTOCOL.md](PROTOCOL.md). Research notes and captures
-live in `_research/` (not shipped with the plugin).
+Protocol details in [PROTOCOL.md](PROTOCOL.md). Local scratch scripts live in
+`_research/`, which is git-ignored and not shipped with the plugin.
 
 ## License
 

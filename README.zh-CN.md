@@ -9,9 +9,6 @@
 Amazon Quick（AWS Quick）账号背后的模型提供给经 magpie 路由的各类 Agent：Claude Code、Codex、
 Gemini CLI、OpenCode、pi 等。可以用浏览器登录（OAuth），也可以复用 Quick 桌面端的登录态。
 
-> 非官方社区插件，用于个人使用及与自有账号的协议互操作。与 Amazon/AWS 无关联，也未获其认可。
-> 详见[免责声明](#免责声明)。
-
 ## 架构
 
 ```
@@ -65,7 +62,7 @@ Agent ──(Anthropic / Responses / Chat / Gemini)──▶ magpie 网关 127.0
       ──(OpenAI Chat Completions)──▶ 本插件的 fetch ──▶ wss://<qbs-cell>/streaming/quickwork-chat-bidirectional-stream
 ```
 
-关键点：**不需要抓包、不需要代理、不需要改 app**。Amazon Quick 桌面端本身就内置一个
+关键点：**复用桌面端已经自带的组件，不拦截流量，也不修改任何程序**。Amazon Quick 桌面端本身就内置一个
 Python 后端（`quickwork-agent`，打包在 `resources/agent.zip` 里），以 `--outpost-only`
 模式独立运行后会在 `127.0.0.1:<port>` 暴露 `/health`、`/auth/status`、`/auth/sncs-session`、
 `/local/outpost-id` 等本地接口，并能读到桌面端保存在系统凭据存储里的登录态。
@@ -152,10 +149,9 @@ Quick 的 `user_message` 用 `agent_mode` 选择档位，服务端再路由到�
 
 ## 免责声明
 
-本项目是非官方社区插件，用于个人使用及与你自己的 Amazon Quick 账号进行协议互操作，与 Amazon/AWS
-无关联，未获其认可或支持。它使用的是 Quick 桌面客户端内部的 WebSocket 协议，而不是公开 API，Quick
-一旦变更就可能失效。请自行确认你的使用方式符合适用于你账号的 AWS 条款；AWS 可能限制其认定为违约的
-账号。本项目按原样提供，不附带任何担保（MIT）。
+工程研究插件，用于个人使用及与自有账号的协议互操作。与 Amazon/AWS 无关联，也未获其认可。
+本插件使用与 Quick 桌面客户端相同的协议，该协议不是公开发布的 API，可能随时变更。请确认你的使用方式
+符合适用于你账号的 AWS 条款。本项目按原样提供，不附带任何担保（MIT）。
 
 ## 安装
 
@@ -331,7 +327,7 @@ npm test          # node --test test/*.test.mjs（fake WS server，无需真账�
 node _research/smoke-plugin.mjs fast   # 真实冒烟（需要本机 Quick 已登录）
 ```
 
-协议细节见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)。研究过程与抓包记录在 `_research/`（不随插件发布）。
+协议细节见 [PROTOCOL.zh-CN.md](PROTOCOL.zh-CN.md)。本地调试脚本放在 `_research/`（已被 git 忽略，不随插件发布）。
 
 ## 许可
 
