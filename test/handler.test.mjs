@@ -2602,3 +2602,36 @@ test('JSON path restores the web_search alias (client_web_search → web_search)
     await f.close()
   }
 })
+
+test('thread reuse survives the client echoing an adapter [quick] note inside assistant content (#41)', async () => {
+  const f = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const sessions = createSessionStore()
+    const opts = { toolConvention: 'tag', identity: 'note-reuse-acct', log: () => {} }
+    const mgr = fakeMgr(f)
+    const sys = bigSystemPrompt(70)
+    const msgs1 = [{ role: 'system', content: sys }, { role: 'user', content: 'hi' }]
+    const r1 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs1 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev1 = await readSse(r1)
+    const echo = ev1.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    assert.ok(echo.includes('> [quick]'), 'turn 1 content carries the note as the client sees it')
+    assert.ok(echo.includes('answer.'))
+
+    // turn 2 echoes the note inside the assistant content, exactly like a client would
+    const msgs2 = [...msgs1, { role: 'assistant', content: echo }, { role: 'user', content: 'next question' }]
+    const r2 = await handleChatCompletions({
+      body: { model: 'fast', stream: true, messages: msgs2 },
+      outpostMgr: mgr, sessions, options: opts,
+    })
+    const ev2 = await readSse(r2)
+    const full2 = ev2.filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const ids = f.state.userMessages.map((m) => m.payload.thread_id)
+    assert.equal(ids[1], ids[0], 'turn 2 reuses turn 1\'s thread despite the echoed note')
+    assert.ok(!full2.includes('64KB'), 'the clip note does not repeat on the reused thread')
+  } finally {
+    await f.close()
+  }
+})

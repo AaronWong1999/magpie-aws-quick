@@ -194,3 +194,15 @@ test('instrHash/instrName survive a persist/reload round trip', async () => {
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('canonMessage strips adapter [quick] notes from assistant text only (#41)', () => {
+  const noted = 'answer.\n\n> [quick] 超过 Quick 单帧 64KB 上限：较早的对话或工具结果已截断'
+  assert.equal(canonMessage({ role: 'assistant', content: noted }), canonMessage({ role: 'assistant', content: 'answer.' }))
+  const calls = [{ id: 'c1', type: 'function', function: { name: 'Read', arguments: '{}' } }]
+  assert.equal(
+    canonMessage({ role: 'assistant', content: noted, tool_calls: calls }),
+    canonMessage({ role: 'assistant', content: 'answer.', tool_calls: calls }),
+    'same with tool_calls present',
+  )
+  assert.notEqual(canonMessage({ role: 'user', content: '> [quick] x' }), canonMessage({ role: 'user', content: '' }), 'user messages are NOT stripped')
+})
