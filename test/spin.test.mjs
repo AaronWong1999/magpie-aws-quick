@@ -2,6 +2,7 @@ import { test, before, after } from 'node:test'
 import assert from 'node:assert/strict'
 import { startFakeQuick } from './helpers/fake-quick.mjs'
 import { handleChatCompletions, resetSpinLedger } from '../lib/handler.mjs'
+import { SPIN_ABSORB_MAX } from '../lib/translate.mjs'
 
 // A stuck conversation answers with the same short sentence, turn after turn,
 // and the client's scheduler keeps asking. Three in a row is the trip.
@@ -150,22 +151,46 @@ test('the ledger works without any session header (Codex sends none)', async () 
   } finally { await f.close() }
 })
 
-test('a scheduled turn with nothing new trips even when the wording drifts', async () => {
+test('a scheduled turn with nothing new is answered from the last turn, at no cost', async () => {
   resetSpinLedger()
   let n = 0
-  const { f, mgr } = await boot(scripted(() => `Answer number ${++n}, which is nothing to do with the last one.`))
+  let upstreamCalls = 0
+  const script = async () => {
+    upstreamCalls++
+    const reply = `Answer number ${++n}, which is nothing to do with the last one.`
+    return [
+      { type: 'text_delta', payload: { delta: reply } },
+      { type: 'text_complete', payload: { text: reply, message_id: 'm1' } },
+      { type: 'message_complete', payload: { text: reply, message_id: 'm1', tool_calls: [], kernel_thread_id: 'home', initiator: 'user' } },
+      { type: 'turn_usage', payload: { input_tokens: 10, output_tokens: 9 } },
+    ]
+  }
+  const { f, mgr } = await boot(script)
   try {
     const msgs = [
       { role: 'user', content: 'do the thing' },
       { role: 'assistant', content: 'done: nothing to report' },
       { role: 'user', content: CONTROL },
     ]
+    const call = () => handleChatCompletions({ body: { model: 'smart', messages: msgs }, outpostMgr: mgr, options: { identity: 'spin-idle', sessionKey: 'sess-idle', log: () => {} } })
+    let last = ''
     for (let i = 1; i <= 3; i++) {
-      const res = await handleChatCompletions({ body: { model: 'smart', messages: msgs }, outpostMgr: mgr, options: { identity: 'spin-idle', sessionKey: 'sess-idle', log: () => {} } })
+      const res = await call()
       assert.equal(res.status, 200)
+      last = (await res.json()).choices[0].message.content
     }
-    const res = await handleChatCompletions({ body: { model: 'smart', messages: msgs }, outpostMgr: mgr, options: { identity: 'spin-idle', sessionKey: 'sess-idle', log: () => {} } })
-    assert.equal(res.status, 502)
-    assert.match((await res.json()).error.message, /nothing new from the client/)
+    const callsBefore = upstreamCalls
+    const absorbed = await call()
+    assert.equal(absorbed.status, 200)
+    assert.equal((await absorbed.json()).choices[0].message.content, last)
+    assert.equal(upstreamCalls, callsBefore, 'the absorbed turn must not call Quick')
+    // …but a run that never ends still escalates, so a real loop is not hidden forever.
+    let escalated = 0
+    for (let i = 0; i < SPIN_ABSORB_MAX + 3; i++) {
+      const res = await call()
+      if (res.status === 502) { escalated = i + 1; break }
+      await res.text()
+    }
+    assert.ok(escalated > 0, 'absorption must eventually give up')
   } finally { await f.close() }
 })
