@@ -42,3 +42,14 @@ test('a real user message in the same turn disables lifting', () => {
   assert.equal(controls.length, 0)
   assert.equal(messages[0].content, msgs[0].content)
 })
+
+test('the relay note names the tool that holds a missing goal objective', async () => {
+  const { hostControlNote } = await import('../lib/translate.mjs')
+  const controls = [{ kinds: ['codex_internal_context'], body: '[codex_internal_context source="goal"]\nContinue working toward the active thread goal.' }]
+  const withGoal = hostControlNote(controls, [{ name: 'get_goal' }, { name: 'exec_command' }])
+  assert.match(withGoal, /call get_goal to read it/)
+  assert.match(withGoal, /Continue working toward the active thread goal/)
+  const withoutGoal = hostControlNote(controls, [{ name: 'exec_command' }])
+  assert.doesNotMatch(withoutGoal, /call .* to read it/)
+  assert.equal(hostControlNote([], [{ name: 'get_goal' }]), '')
+})
